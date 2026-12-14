@@ -36,6 +36,9 @@ rquickjs = "0.14"
 [target.'cfg(target_os = "macos")'.dependencies]
 # already in the tree through GPUI; used to hide the pointer with the player controls
 objc2 = "0.6"
+# already in the tree through objc2's AppKit bindings; the Now Playing thumbnail is handed
+# over through a block, see src/now_playing.rs
+block2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # already in the tree through GPUI's Windows backend
