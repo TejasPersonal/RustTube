@@ -88,6 +88,8 @@ data class AppSettings(
     val blockedKeywords: Set<String> = emptySet(),
     /** Videos the user disliked (kept on the device; sent to YouTube too when signed in). */
     val dislikedVideos: Set<String> = emptySet(),
+    /** Videos marked "Not interested": kept out of every feed. */
+    val notInterested: Set<String> = emptySet(),
     // Player
     val qualityWifi: Int = 0,
     val qualityMobile: Int = 480,
@@ -116,6 +118,7 @@ data class AppSettings(
     val rotateToFullscreen: Boolean = true,
     val controlsTimeoutSec: Int = 3,
     val showTitleInPlayer: Boolean = true,
+    val miniPlayerStyle: String = "classic",
     // Swipe controls
     val swipeBrightness: Boolean = true,
     val swipeVolume: Boolean = true,
@@ -187,6 +190,7 @@ object K {
     val hideChapters = booleanPreferencesKey("hide_chapters")
     val blockedKeywords = stringSetPreferencesKey("blocked_keywords")
     val dislikedVideos = stringSetPreferencesKey("disliked_videos")
+    val notInterested = stringSetPreferencesKey("not_interested")
     val qualityWifi = intPreferencesKey("quality_wifi")
     val qualityMobile = intPreferencesKey("quality_mobile")
     val rememberQuality = booleanPreferencesKey("remember_quality")
@@ -214,6 +218,7 @@ object K {
     val rotateToFullscreen = booleanPreferencesKey("rotate_fullscreen")
     val controlsTimeoutSec = intPreferencesKey("controls_timeout")
     val showTitleInPlayer = booleanPreferencesKey("show_title_player")
+    val miniPlayerStyle = stringPreferencesKey("mini_player_style")
     val swipeBrightness = booleanPreferencesKey("swipe_brightness")
     val swipeVolume = booleanPreferencesKey("swipe_volume")
     val swipeToDismissFullscreen = booleanPreferencesKey("swipe_dismiss_fullscreen")
@@ -289,6 +294,7 @@ fun Preferences.toSettings(): AppSettings {
         hideChapters = this[K.hideChapters] ?: d.hideChapters,
         blockedKeywords = this[K.blockedKeywords] ?: d.blockedKeywords,
         dislikedVideos = this[K.dislikedVideos] ?: d.dislikedVideos,
+        notInterested = this[K.notInterested] ?: d.notInterested,
         qualityWifi = this[K.qualityWifi] ?: d.qualityWifi,
         qualityMobile = this[K.qualityMobile] ?: d.qualityMobile,
         rememberQuality = this[K.rememberQuality] ?: d.rememberQuality,
@@ -316,6 +322,7 @@ fun Preferences.toSettings(): AppSettings {
         rotateToFullscreen = this[K.rotateToFullscreen] ?: d.rotateToFullscreen,
         controlsTimeoutSec = this[K.controlsTimeoutSec] ?: d.controlsTimeoutSec,
         showTitleInPlayer = this[K.showTitleInPlayer] ?: d.showTitleInPlayer,
+        miniPlayerStyle = this[K.miniPlayerStyle] ?: d.miniPlayerStyle,
         swipeBrightness = this[K.swipeBrightness] ?: d.swipeBrightness,
         swipeVolume = this[K.swipeVolume] ?: d.swipeVolume,
         swipeToDismissFullscreen = this[K.swipeToDismissFullscreen] ?: d.swipeToDismissFullscreen,

@@ -16,18 +16,23 @@ class ChatMessage(
     val verified: Boolean,
     /** Super Chat amount ("₹100.00"). */
     val paid: String?,
+    /** The channel's custom emoji in [text]: shortcut (":face-blue-smiling:") to its picture. */
+    val emojis: Map<String, String> = emptyMap(),
 )
 
-class ChatBatch(val messages: List<ChatMessage>, val next: String?, val timeoutMs: Long)
+class ChatBatch(val messages: List<ChatMessage>, val next: String?, val timeoutMs: Long, val sendParams: String? = null)
 
-/** The two views of a stream's chat: YouTube's "Top chat" and every message ("Live chat"). */
-class ChatTokens(val top: String, val all: String)
+/**
+ * The two views of a stream's chat: YouTube's "Top chat" and every message ("Live chat"),
+ * the send params youtube.com got for the account, and the stream's channel ("UC…").
+ */
+class ChatTokens(val top: String, val all: String, val sendParams: String? = null, val channelId: String? = null)
 
 /** A live stream's chat, as youtube.com reads it (port of the desktop app's live chat). */
 object LiveChat {
     /** The chat of a live (not replayed) stream, or null when it has none. */
-    suspend fun tokens(videoId: String): ChatTokens? {
-        val r = InnerTube.call("next") { put("videoId", videoId) }
+    suspend fun tokens(videoId: String, auth: InnerTubeAuth? = null, client: InnerTube.Client = InnerTube.Client.WEB): ChatTokens? {
+        val r = InnerTube.call("next", client, auth) { put("videoId", videoId) }
         return tokensFrom(r)
     }
 
@@ -36,19 +41,29 @@ object LiveChat {
         if (J.bool(lc["isReplay"]) == true) return null
         // Only the main token works on its own; "Top chat" and "Live chat" differ by one flag inside it.
         val first = J.s(lc, "/continuations/0/reloadContinuationData/continuation") ?: return null
-        return ChatTokens(first, first.replaceFirst("ggEMCAQY", "ggEMCAEY"))
+        val send = J.find(lc, "sendLiveChatMessageEndpoint")?.let { J.str(it["params"]) }
+        return ChatTokens(first, first.replaceFirst("ggEMCAQY", "ggEMCAEY"), send, channelIdFrom(r))
     }
 
-    suspend fun poll(token: String): ChatBatch = parse(InnerTube.call("live_chat/get_live_chat") { put("continuation", token) })
+    /** The watch page's channel: the owner row's browse id ("UC…"). */
+    internal fun channelIdFrom(r: JsonElement): String? {
+        val owner = J.find(r, "videoOwnerRenderer") ?: return null
+        return J.s(owner, "/navigationEndpoint/browseEndpoint/browseId")?.takeIf { it.startsWith("UC") }
+    }
+
+    suspend fun poll(token: String, auth: InnerTubeAuth? = null, client: InnerTube.Client = InnerTube.Client.WEB): ChatBatch =
+        parse(InnerTube.call("live_chat/get_live_chat", client, auth) { put("continuation", token) })
 
     internal fun parse(r: JsonElement): ChatBatch {
         val c = J.at(r, "/continuationContents/liveChatContinuation") ?: throw java.io.IOException("The chat has ended")
         val messages = J.arr(c["actions"]).mapNotNull { a -> J.at(a, "/addChatItemAction/item")?.let(::message) }
         val next = (J.at(c, "/continuations/0") as? JsonObject)?.values?.firstOrNull()
+        val send = J.find(c, "sendLiveChatMessageEndpoint")?.let { J.str(it["params"]) }
         return ChatBatch(
             messages,
             next = J.str(next["continuation"]),
             timeoutMs = (J.long(next["timeoutMs"]) ?: 5000L).coerceIn(1000L, 15_000L),
+            sendParams = send,
         )
     }
 
@@ -67,17 +82,19 @@ object LiveChat {
                 null -> if (badge["customThumbnail"] != null && role == ChatRole.Viewer) role = ChatRole.Member
             }
         }
+        val emojis = HashMap<String, String>()
         return ChatMessage(
             id = J.str(r["id"]).orEmpty(),
             author = J.optText(r["authorName"]).orEmpty(),
             authorPhoto = J.smallThumb(r["authorPhoto"]),
-            text = text(r["message"]),
+            text = text(r["message"], emojis),
             role = role, verified = verified,
             paid = if (paid != null) J.optText(paid["purchaseAmountText"]) else null,
+            emojis = emojis,
         )
     }
 
-    private fun text(msg: JsonElement?): String {
+    private fun text(msg: JsonElement?, emojis: MutableMap<String, String>): String {
         val runs = J.arr(msg["runs"])
         if (runs.isEmpty()) return J.optText(msg).orEmpty()
         return buildString {
@@ -85,7 +102,11 @@ object LiveChat {
                 val t = J.str(run["text"])
                 if (t != null) { append(t); continue }
                 val e = run["emoji"] ?: continue
-                append(if (J.bool(e["isCustomEmoji"]) == true) J.s(e, "/shortcuts/0").orEmpty() else J.str(e["emojiId"]).orEmpty())
+                if (J.bool(e["isCustomEmoji"]) == true) {
+                    val shortcut = J.s(e, "/shortcuts/0").orEmpty()
+                    J.smallThumb(e["image"])?.let { if (shortcut.isNotEmpty()) emojis[shortcut] = it }
+                    append(shortcut)
+                } else append(J.str(e["emojiId"]).orEmpty())
             }
         }
     }

@@ -25,6 +25,10 @@ pub struct VideoItem {
     /// Only channel members can watch it (youtube.com's green "Members only" label).
     #[serde(default)]
     pub is_members_only: bool,
+    /// youtube.com's "Not interested" feedback token from this item's menu. It
+    /// is tied to the session that fetched the page, so it is never saved.
+    #[serde(skip)]
+    pub feedback_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -112,6 +116,8 @@ pub struct DescriptionLink {
 
 #[derive(Clone, Debug, Default)]
 pub struct WatchPlaylist {
+    /// YouTube's playlist id; kept with the API payload for links and history.
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub items: Vec<VideoItem>,
@@ -167,6 +173,8 @@ pub struct ChannelTab {
     /// URL ("featured", "videos", "shorts", "streams", "playlists", …)
     pub kind: String,
     pub params: Option<String>,
+    /// whether YouTube marks this tab as selected; kept for channel-page UI.
+    #[allow(dead_code)]
     pub selected: bool,
 }
 
@@ -198,6 +206,8 @@ pub struct PlaylistPage {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamFormat {
+    /// YouTube's format id; kept for diagnostics and format-specific features.
+    #[allow(dead_code)]
     pub itag: u32,
     pub url: String,
     pub mime: String,
@@ -217,6 +227,8 @@ pub struct StreamFormat {
 #[derive(Clone, Debug, Default)]
 pub struct CaptionTrack {
     pub json3_url: Option<String>,
+    /// YouTube's native format, with the pens and positions of styled tracks.
+    pub srv3_url: Option<String>,
     pub lang: String,
     pub name: String,
     pub url: String,
@@ -278,11 +290,15 @@ pub struct EndScreenElement {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
+    /// YouTube's video id; kept with the API payload for links and history.
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub author: String,
     pub channel_id: String,
     pub length_secs: u64,
+    /// view count from the API; kept for video details that show it.
+    #[allow(dead_code)]
     pub view_count: Option<u64>,
     pub description: String,
     pub is_live: bool,

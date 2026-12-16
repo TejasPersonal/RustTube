@@ -81,7 +81,13 @@ impl Account {
                 if let Some(sts) = super::web::reporting::sts() {
                     body["playbackContext"] = json!({ "contentPlaybackContext": { "signatureTimestamp": sts, "html5Preference": "HTML5_PREF_WANTS" } });
                 }
-                s.call("player", body)
+                let r = s.call("player", body)?;
+                // expired cookies still get a player response, with no account behind it
+                if super::web::logged_out(&r) {
+                    super::web::mark_expired();
+                    anyhow::bail!("YouTube refused the browser session");
+                }
+                Ok(r)
             }
             Session::Tv(s) => {
                 let token = s.access_token()?;
@@ -118,12 +124,8 @@ impl Account {
             self.if_current(|| ()).is_some(),
             "YouTube history account changed"
         );
-        if matches!(self.0, Session::Web(_))
-            && response
-                .pointer("/responseContext/mainAppWebResponseContext/loggedOut")
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
+        if matches!(self.0, Session::Web(_)) && super::web::logged_out(&response) {
+            super::web::mark_expired();
             return Err(anyhow!(
                 "YouTube refused the browser session. Connect it again."
             ));
@@ -201,15 +203,27 @@ impl Account {
         Ok(())
     }
 
-    pub fn remove(&self, video_id: &str, token: &str) -> Result<()> {
+    /// Sends one menu feedback token and requires YouTube to have processed it.
+    fn send_feedback(&self, token: &str) -> Result<()> {
         let response = self.call("feedback", json!({ "feedbackTokens": [token] }))?;
         if response
             .pointer("/feedbackResponses/0/isProcessed")
             .and_then(Value::as_bool)
             == Some(false)
         {
-            return Err(anyhow!("YouTube did not remove this video"));
+            return Err(anyhow!("YouTube did not accept the feedback"));
         }
+        Ok(())
+    }
+
+    /// Sends a menu feedback action for this account, such as "Not interested".
+    /// The token comes from the item's menu in a browse response.
+    pub fn feedback(&self, token: &str) -> Result<()> {
+        self.send_feedback(token)
+    }
+
+    pub fn remove(&self, video_id: &str, token: &str) -> Result<()> {
+        self.send_feedback(token)?;
         self.if_current(|| crate::store::try_history_remove(video_id))
             .ok_or_else(|| anyhow!("YouTube history account changed"))?
     }
@@ -291,21 +305,7 @@ fn position(video: &VideoItem, node: &Value) -> Option<Position> {
 }
 
 fn removal_token(node: &Value) -> Option<String> {
-    let mut items = Vec::new();
-    super::json::find_all(node, "menuServiceItemRenderer", &mut items);
-    super::json::find_all(node, "listItemViewModel", &mut items);
-    items.into_iter().find_map(|item| {
-        let icon = find(item, "iconType")
-            .or_else(|| find(item, "imageName"))
-            .and_then(Value::as_str);
-        if !matches!(icon, Some("DELETE" | "REMOVE_FROM_HISTORY")) {
-            return None;
-        }
-        find(item, "feedbackEndpoint")?
-            .get("feedbackToken")?
-            .as_str()
-            .map(str::to_owned)
-    })
+    super::json::feedback_token(node, &["DELETE", "REMOVE_FROM_HISTORY"])
 }
 
 #[cfg(test)]

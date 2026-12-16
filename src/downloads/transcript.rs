@@ -330,6 +330,7 @@ mod tests {
             auto,
             url: uri.into(),
             json3_url: Some(uri.into()),
+            ..Default::default()
         }
     }
 

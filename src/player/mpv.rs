@@ -144,7 +144,6 @@ struct Fns {
     command_async: unsafe extern "C" fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int,
     observe_property: unsafe extern "C" fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
-    wakeup: unsafe extern "C" fn(*mut mpv_handle),
     free: unsafe extern "C" fn(*mut c_void),
     error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     rc_create: unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut mpv_render_param) -> c_int,
@@ -273,7 +272,6 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
                         command_async: sym!("mpv_command_async"),
                         observe_property: sym!("mpv_observe_property"),
                         wait_event: sym!("mpv_wait_event"),
-                        wakeup: sym!("mpv_wakeup"),
                         free: sym!("mpv_free"),
                         error_string: sym!("mpv_error_string"),
                         rc_create: sym!("mpv_render_context_create"),
@@ -442,6 +440,9 @@ pub enum MpvEvent {
 pub enum PropValue {
     Double(f64),
     Flag(bool),
+    /// A string property (for example `hwdec-current`). Nothing reads it yet,
+    /// but the event is kept instead of being silently dropped.
+    #[allow(dead_code)]
     Str(String),
     Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
 }
@@ -460,27 +461,21 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("mute", MPV_FORMAT_FLAG),
     ("dwidth", MPV_FORMAT_DOUBLE),
     ("dheight", MPV_FORMAT_DOUBLE),
+    ("container-fps", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
 ];
 
 #[cfg(windows)]
-fn set_playback_awake(playing: bool, video: bool) {
+fn set_playback_awake(playing: bool) {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
-    let mut flags = ES_CONTINUOUS;
-    if playing {
-        flags |= ES_SYSTEM_REQUIRED;
-        if video {
-            flags |= ES_DISPLAY_REQUIRED;
-        }
-    }
+    let flags = ES_CONTINUOUS | if playing { ES_SYSTEM_REQUIRED } else { 0 };
     unsafe { SetThreadExecutionState(flags) };
 }
 
@@ -580,8 +575,6 @@ impl Mpv {
             let ev_cb = events.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
-                #[cfg(windows)]
-                let (mut playing, mut has_video) = (false, false);
                 loop {
                     let e = (f.wait_event)(ev_handle.0, -1.0);
                     if e.is_null() {
@@ -624,16 +617,8 @@ impl Mpv {
                                     }
                                 };
                                 #[cfg(windows)]
-                                match name {
-                                    "core-idle" => {
-                                        playing = matches!(val.as_ref(), Some(PropValue::Flag(false)));
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    "dwidth" => {
-                                        has_video = matches!(val.as_ref(), Some(PropValue::Double(width)) if *width > 0.0);
-                                        set_playback_awake(playing, has_video);
-                                    }
-                                    _ => {}
+                                if name == "core-idle" {
+                                    set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
                                 }
                                 if let Some(v) = val {
                                     ev_cb(MpvEvent::Prop(name, v));
@@ -644,7 +629,7 @@ impl Mpv {
                     }
                 }
                 #[cfg(windows)]
-                set_playback_awake(false, false);
+                set_playback_awake(false);
             })?;
 
             // render thread

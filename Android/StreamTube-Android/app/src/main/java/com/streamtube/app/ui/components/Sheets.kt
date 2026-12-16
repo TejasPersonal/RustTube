@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.outlined.PlaylistAdd
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.NotInterested
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Delete
@@ -68,7 +69,7 @@ fun VideoMenuSheet(
 ) {
     val c = LocalContainer.current
     val actions = LocalActions.current
-    val scope = rememberCoroutineScope()
+    // Actions run on the app scope (c.scope): each item closes the menu, which would cancel a scope of its own first.
     val playing = c.player.state.collectAsState().value.current != null
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -109,7 +110,7 @@ fun VideoMenuSheet(
                 onDismiss()
             }
             MenuItem(Icons.Outlined.WatchLater, "Save to Watch later") {
-                scope.launch {
+                c.scope.launch {
                     val added = c.library.toggleWatchLater(video)
                     actions.toast(if (added) "Saved to Watch later" else "Removed from Watch later")
                 }
@@ -118,16 +119,26 @@ fun VideoMenuSheet(
             MenuItem(Icons.AutoMirrored.Outlined.PlaylistAdd, "Save to playlist") { onDismiss(); onSave() }
             if (!video.isLive) MenuItem(Icons.Outlined.Download, "Download") { onDismiss(); onDownload() }
             MenuItem(Icons.Outlined.Share, "Share") { actions.share(video.title, video.url); onDismiss() }
+            if (!fromHistory) MenuItem(Icons.Outlined.NotInterested, "Not interested") {
+                val id = video.id
+                c.scope.launch {
+                    c.settings.edit { it[com.streamtube.app.data.prefs.K.notInterested] = (it[com.streamtube.app.data.prefs.K.notInterested] ?: emptySet()) + id }
+                    actions.toast("Video removed. You won't see it in your feeds again.", "Undo") {
+                        c.scope.launch { c.settings.edit { it[com.streamtube.app.data.prefs.K.notInterested] = (it[com.streamtube.app.data.prefs.K.notInterested] ?: emptySet()) - id } }
+                    }
+                }
+                onDismiss()
+            }
             if (video.channelUrl.isNotBlank()) {
                 MenuItem(Icons.Outlined.Person, "Go to channel") { actions.openChannel(video.channelUrl, video.channelName); onDismiss() }
                 MenuItem(Icons.Outlined.Block, "Don't recommend channel") {
-                    scope.launch { c.library.block(video.channelUrl, video.channelName) }
+                    c.scope.launch { c.library.block(video.channelUrl, video.channelName) }
                     actions.toast("${video.channelName} is blocked. Unblock it in Settings › Feed & content.")
                     onDismiss()
                 }
             }
             if (fromHistory) MenuItem(Icons.Outlined.Delete, "Remove from watch history") {
-                scope.launch {
+                c.scope.launch {
                     val entry = c.db.history().get(video.id)
                     c.library.removeFromHistory(video.id)
                     if (entry != null) actions.toast("Removed from watch history", "Undo") { c.scope.launch { c.db.history().upsert(entry) } }
@@ -210,7 +221,6 @@ fun DownloadDialog(video: VideoItem, onDismiss: () -> Unit) {
     val c = LocalContainer.current
     val s = LocalSettings.current
     val actions = LocalActions.current
-    val scope = rememberCoroutineScope()
     val qualities = listOf(2160, 1440, 1080, 720, 480, 360, 240, 144)
     var quality by remember { mutableIntStateOf(s.dlQuality) }
     var audio by remember { mutableStateOf(s.dlAudioOnly) }
@@ -238,7 +248,8 @@ fun DownloadDialog(video: VideoItem, onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
-                scope.launch { c.downloads.enqueue(video, audio, quality) }
+                // The app scope: closing the dialog would cancel a scope of its own before the download is queued.
+                c.scope.launch { c.downloads.enqueue(video, audio, quality) }
                 actions.toast("Download started", "View") { actions.openDownloads() }
                 onDismiss()
             }) { Text("Download") }

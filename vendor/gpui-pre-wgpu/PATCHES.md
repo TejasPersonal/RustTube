@@ -13,3 +13,11 @@ right-to-left lines (Arabic, Hebrew, ...) need visual left-to-right glyph orderi
   lines to the left of `origin.x`, clipping Arabic and Hebrew titles in card views.
   Iterating `layout.glyphs.iter().rev()` when `line.rtl` is `true` emits the
   glyphs in visual left-to-right order.
+
+## Japanese and Korean CJK fallback
+
+- `CosmicTextSystem::new`: cosmic-text 0.19 chooses the Han fallback face by an
+  exact locale match (`"ja"`, `"ko"`), so a system locale with a region such as
+  `ja-JP` fell through to Noto Sans CJK SC and kanji were drawn with Simplified
+  Chinese glyph shapes. The locale is reduced to `ja` / `ko` before the font
+  system is built. Fixed upstream in pop-os/cosmic-text#522 (not yet released).

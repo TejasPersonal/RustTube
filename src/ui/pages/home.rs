@@ -160,6 +160,7 @@ pub struct HomePage {
     rows: Arc<Vec<FeedRow>>,
     row_size: (Pixels, Pixels),
     serial: u64,
+    feed_hidden: bool,
     /// redraws the music mode button when the mode changes elsewhere
     _music: Subscription,
 }
@@ -189,10 +190,17 @@ fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: 
                 continue;
             }
         }
+        // a blocked channel's card leaves the feed like its videos do (#267)
+        if matches!(item, Item::Channel(c) if store::is_blocked_channel(&c.id, settings)) {
+            continue;
+        }
         cards.push(index);
     }
 
-    let split = cards.len().min(12);
+    // about 12 cards before the Shorts shelf, in whole rows: 12 leaves a ragged
+    // third row at 5 or 7 columns (#480)
+    let columns = columns.max(1);
+    let split = cards.len().min(12usize.div_ceil(columns) * columns);
     let (first, rest) = cards.split_at(split);
     let mut rows = Vec::new();
     for (index, row) in first.chunks(columns).enumerate() {
@@ -251,6 +259,7 @@ impl HomePage {
             rows: Arc::default(),
             row_size: (px(0.), px(0.)),
             serial: 0,
+            feed_hidden: false,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|this, cx| {
                 if this.chip == MUSIC_CHIP {
                     cx.notify();
@@ -270,6 +279,11 @@ impl HomePage {
         self.serial += 1;
         let serial = self.serial;
         let chip = self.chip;
+        self.feed_hidden = chip == 0 && store::settings_snapshot().hide_home_feed;
+        if self.feed_hidden {
+            cx.notify();
+            return;
+        }
         // at startup, show the last feed right away instead of a spinner
         let mut from_cache = false;
         if chip == 0 && !crate::incognito::active() && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -502,6 +516,9 @@ impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
+        if self.feed_hidden != (self.chip == 0 && s.hide_home_feed) {
+            self.load(cx);
+        }
         let rem = window.rem_size();
         let width = content_width(cx);
         let (columns, card_width) = grid_columns(width, 300.0, rem);
@@ -559,6 +576,7 @@ impl Render for HomePage {
             div().absolute().inset_0().px_6().pt_2().pb_24().child(content).into_any_element()
         };
         let body: AnyElement = match &self.items {
+            _ if self.feed_hidden => div().into_any_element(),
             Load::Loading => message(spinner(cx).into_any_element()),
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {

@@ -251,7 +251,6 @@ impl Render for ChannelPage {
         };
         let s = store::settings_snapshot();
         let subscribed = store::is_subscribed(&d.info.id);
-        let blocked = s.blocked_channels.iter().any(|(i, _)| *i == d.info.id);
         let speed = store::channel_speed(&d.info.id);
         let info2 = d.info.clone();
         let header = div()
@@ -328,30 +327,8 @@ impl Render for ChannelPage {
                                     .child(subscribe_button("ch-sub".into(), &d.info, subscribed, cx))
                                     .when_some(speed, |el, sp| el.child(pill("ch-speed", Some("gauge"), tf!("{0}x speed", sp), cx)))
                                     .child(pill("ch-more", Some("ellipsis"), "", cx).w_9().px_0().justify_center().on_click(move |ev, window, cx| {
-                                        let info = info2.clone();
-                                        let info3 = info2.clone();
-                                        let id = info2.id.clone();
-                                        let mut items = vec![
-                                            MenuItem::new("link", t("Copy channel link"), move |_, cx| {
-                                                copy_to_clipboard(format!("https://www.youtube.com/channel/{}", info.id), cx)
-                                            }),
-                                            MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
-                                                let _ = open::that(format!("https://www.youtube.com/channel/{id}"));
-                                            }),
-                                        ];
-                                        if blocked {
-                                            items.push(MenuItem::new("circle-check", t("Unblock channel"), move |_, cx| {
-                                                let id = info3.id.clone();
-                                                store::update_settings(|s| s.blocked_channels.retain(|(i, _)| *i != id));
-                                                cx.refresh_windows();
-                                            }));
-                                        } else {
-                                            items.push(MenuItem::new("ban", t("Block channel (hide everywhere)"), move |_, cx| {
-                                                let (id, name) = (info3.id.clone(), info3.name.clone());
-                                                store::update_settings(|s| s.blocked_channels.push((id, name)));
-                                                cx.refresh_windows();
-                                            }));
-                                        }
+                                        // the channel's menu, as on its cards, plus what only its page knows
+                                        let mut items = channel_menu_items(&info2);
                                         if store::speed_reset_available(&info2.id) {
                                             let id = info2.id.clone();
                                             items.push(MenuItem::new("gauge", t("Reset remembered speed"), move |_, cx| {
@@ -399,6 +376,8 @@ impl Render for ChannelPage {
                     .iter()
                     .filter(|i| match i {
                         Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
+                        // another blocked channel's card goes, like its videos (#267)
+                        Item::Channel(c) => !store::is_blocked_channel(&c.id, &s),
                         _ => true,
                     })
                     .collect();

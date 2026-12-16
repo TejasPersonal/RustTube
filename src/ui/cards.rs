@@ -9,6 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 // ───────────────────────── watched progress cache ─────────────────────────
 
@@ -163,7 +164,16 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         // sddefault/hqdefault) wins over the size, the image ends up taller than
         // the card and shows top-aligned with the bottom cut off
         // overflow_hidden clips to a rectangle, so the image rounds its own corners
-        .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
+        .child({
+            let image = img(SharedString::from(url.clone())).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover);
+            // a DeArrow frame the thumbnail service can't give falls back to YouTube's (#585)
+            if url != v.thumbnail && !v.thumbnail.is_empty() {
+                let original = SharedString::from(v.thumbnail.clone());
+                image.with_fallback(move || img(original.clone()).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover).into_any_element())
+            } else {
+                image
+            }
+        })
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
@@ -187,19 +197,25 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
 pub fn download_menu_items(video: &VideoItem, anchor: Point<Pixels>) -> Vec<MenuItem> {
     let mut items: Vec<_> = crate::downloads::FORMATS
         .iter()
-        .map(|&(format, label)| {
+        .map(|&(format, label, group)| {
             let video = video.clone();
             let icon = if format == "audio" { "music" } else { "film" };
             MenuItem::new(icon, t(label), move |_, cx| {
                 crate::downloads::start(video.clone(), Some(format.into()), cx);
             })
+            // lines between the recommended, MP4, any-codec and audio-only groups
+            .divider(group)
         })
         .collect();
-    for &(format, label) in crate::downloads::TRANSCRIPTS {
+    for (i, &(format, label)) in crate::downloads::TRANSCRIPTS.iter().enumerate() {
         let video = video.clone();
-        items.push(MenuItem::new("captions", t(label), move |window, cx| {
-            super::transcript_menu::open_picker(anchor, &video, format, window, cx);
-        }));
+        items.push(
+            MenuItem::new("captions", t(label), move |window, cx| {
+                super::transcript_menu::open_picker(anchor, &video, format, window, cx);
+            })
+            // the transcripts are a group of their own
+            .divider(i == 0),
+        );
     }
     items
 }
@@ -280,18 +296,14 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     extras.push(MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
         let _ = open::that(format!("https://www.youtube.com/watch?v={id2}"));
     }));
-    let hid_id = v.id.clone();
-    let hid_title = v.title.clone();
-    items.push(MenuItem::new("eye-off", t("Not interested"), move |_, cx| {
-        let (id, title) = (hid_id.clone(), hid_title.clone());
-        store::update_settings(|s| {
-            if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
-                s.hidden_videos.push((id, title));
-            }
-        });
-        toast(cx, t("Video hidden. Manage in Settings → Content filters"));
-        cx.refresh_windows();
-    }));
+    let hid = v.clone();
+    items.push(MenuItem::new("eye-off", t("Hide video"), move |_, cx| hide_video(&hid, cx)));
+    // only when the account can actually carry the signal, so the item never
+    // pretends to do what a local hide already does
+    if let Some(token) = v.feedback_token.clone().filter(|_| crate::api::history::Account::current().is_some()) {
+        let v = v.clone();
+        items.push(MenuItem::new("thumbs-down", t("Not interested"), move |_, cx| not_interested(&v, &token, cx)));
+    }
     if let Some(cid) = v.channel_id.clone() {
         let name = v.channel_name.clone();
         items.push(MenuItem::new("ban", t("Don't recommend channel"), move |_, cx| {
@@ -315,6 +327,84 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }
     items.extend(extras);
     items
+}
+
+/// How long a hide's Undo stays in the toast: youtube.com keeps it about five seconds.
+const UNDO_TOAST: Duration = Duration::from_secs(5);
+
+/// Hides a video from feeds; the toast's Undo brings it back.
+fn hide_video(v: &VideoItem, cx: &mut App) {
+    let (id, title) = (v.id.clone(), v.title.clone());
+    if store::settings_snapshot().hidden_videos.iter().any(|(i, _)| *i == id) {
+        return;
+    }
+    crate::player::preview::stop(cx);
+    store::update_settings(|s| {
+        if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
+            s.hidden_videos.push((id.clone(), title));
+        }
+    });
+    let undo_id = id.clone();
+    let undo: Arc<dyn Fn(&mut Window, &mut App)> = Arc::new(move |_window, cx| unhide_video(&undo_id, cx));
+    toast_with_actions_for(cx, t("Video hidden"), vec![(t("Undo").into(), undo)], UNDO_TOAST);
+    cx.refresh_windows();
+}
+
+/// Takes a video back out of `hidden_videos` (the toast's Undo).
+fn unhide_video(id: &str, cx: &mut App) {
+    store::update_settings(|s| s.hidden_videos.retain(|(v, _)| v != id));
+    cx.refresh_windows();
+}
+
+/// youtube.com's "Not interested": sends the item's feedback token to the
+/// account, then hides the video. No Undo: the local card can come back, but
+/// the recommendation signal itself cannot be taken back.
+fn not_interested(v: &VideoItem, token: &str, cx: &mut App) {
+    let Some(account) = crate::api::history::Account::current() else { return };
+    let (token, id, title) = (token.to_string(), v.id.clone(), v.title.clone());
+    cx.spawn(async move |cx| {
+        let result = blocking(move || account.feedback(&token)).await;
+        let _ = cx.update(|cx| match result {
+            Ok(()) => {
+                store::update_settings(|s| {
+                    if !s.hidden_videos.iter().any(|(i, _)| *i == id) {
+                        s.hidden_videos.push((id.clone(), title));
+                    }
+                });
+                cx.refresh_windows();
+            }
+            Err(_) => toast(cx, t("Something went wrong")),
+        });
+    })
+    .detach();
+}
+
+/// Top-right × on a video card; same as the menu's Hide video. Shown while the
+/// pointer is over the card, like its hover backdrop.
+fn hide_button(id: SharedString, v: &VideoItem, cx: &App) -> Stateful<Div> {
+    let p = pal(cx);
+    let v = v.clone();
+    div()
+        .id(id)
+        .absolute()
+        .top(px(8.))
+        .right(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(hsla(0., 0., 0., 0.55))
+        .hover(move |s| s.bg(p.hover))
+        .invisible()
+        .group_hover("card", |s| s.visible())
+        .child(icon("x").size_3p5().text_color(white()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            hide_video(&v, cx);
+        })
 }
 
 fn is_watched_in_history(id: &str) -> bool {
@@ -353,16 +443,21 @@ fn right_click_menu(v: &VideoItem, extra: MenuExtra) -> impl Fn(&MouseDownEvent,
     let v = v.clone();
     move |ev, window, cx| {
         cx.stop_propagation();
-        let selected = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
-        let mut items = Vec::new();
-        if !selected.is_empty() {
-            items.push(MenuItem::new("copy", t("Copy"), move |_, cx| {
-                copy_text_to_clipboard(selected.clone(), cx);
-            }));
-        }
+        let mut items = selected_text_item(window, cx);
         items.extend(menu_with(&v, &extra));
         open_menu(ev.position, items, window, cx);
     }
+}
+
+/// "Copy" for text selected in the window: it leads a card's right-click menu.
+fn selected_text_item(window: &mut Window, cx: &mut App) -> Vec<MenuItem> {
+    let selected = gpui_kit::base::TextSelection::selected_text(window, cx).trim().to_string();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    vec![MenuItem::new("copy", t("Copy"), move |_, cx| {
+        copy_text_to_clipboard(selected.clone(), cx);
+    })]
 }
 
 /// The lighter rounded background that appears behind a card under the pointer. It
@@ -382,11 +477,10 @@ fn hover_backdrop(cx: &App) -> impl IntoElement {
         .group_hover("card", |s| s.visible())
 }
 
-/// The three-dots button, shown while the pointer is over its card; `extra` items go
-/// into the menu after "Save to playlist…".
-fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+/// A card's three-dots button, shown while the pointer is over the card. `menu`
+/// is built when the button opens it.
+fn menu_button(id: SharedString, menu: impl Fn() -> Vec<MenuItem> + 'static, cx: &App) -> Stateful<Div> {
     let p = pal(cx);
-    let v = v.clone();
     div()
         .id(id)
         .flex()
@@ -403,8 +497,15 @@ fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
-            open_menu(ev.position(), menu_with(&v, &extra), window, cx);
+            open_menu(ev.position(), menu(), window, cx);
         })
+}
+
+/// A video card's three-dots button; `extra` items go into the menu after
+/// "Save to playlist…".
+fn more_button_with(id: SharedString, v: &VideoItem, extra: MenuExtra, cx: &App) -> Stateful<Div> {
+    let v = v.clone();
+    menu_button(id, move || menu_with(&v, &extra), cx)
 }
 
 fn watch_route(v: &VideoItem) -> Route {
@@ -432,7 +533,7 @@ fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
         .child(gpui_kit::base::SelectableText::new(id, title))
 }
 
-fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+pub(crate) fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |event, window, cx| {
         if let ClickEvent::Mouse(click) = event {
             if click.down.button == MouseButton::Middle && click.up.button == MouseButton::Middle {
@@ -488,6 +589,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         })
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
+        .when(store::settings_snapshot().hide_button_on_cards, |d| d.child(hide_button(SharedString::from(format!("vh-{}", v.id)), v, cx)))
         .child(
             div()
                 .flex()
@@ -577,6 +679,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         })
         .child(hover_backdrop(cx))
         .child(thumbnail(v, thumb, width, h, px(12.), cx))
+        .when(store::settings_snapshot().hide_button_on_cards, |d| d.child(hide_button(SharedString::from(format!("sh-{}", v.id)), v, cx)))
         .child(
             div()
                 .flex()
@@ -752,11 +855,55 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
 
 // ───────────────────────── channel & playlist ─────────────────────────
 
+/// A channel's menu, the same on its cards as on its page: its link, YouTube,
+/// and blocking it everywhere, or taking that back.
+pub fn channel_menu_items(c: &ChannelItem) -> Vec<MenuItem> {
+    let (id, id2) = (c.id.clone(), c.id.clone());
+    let mut items = vec![
+        MenuItem::new("link", t("Copy channel link"), move |_, cx| {
+            copy_to_clipboard(format!("https://www.youtube.com/channel/{id}"), cx)
+        }),
+        MenuItem::new("globe", t("Open on YouTube"), move |_, _| {
+            let _ = open::that(format!("https://www.youtube.com/channel/{id2}"));
+        }),
+    ];
+    let (id, name) = (c.id.clone(), c.name.clone());
+    if store::is_blocked_channel(&c.id, &store::settings_snapshot()) {
+        items.push(MenuItem::new("circle-check", t("Unblock channel"), move |_, cx| {
+            store::update_settings(|s| s.blocked_channels.retain(|(i, _)| *i != id));
+            cx.refresh_windows();
+        }));
+    } else {
+        items.push(MenuItem::new("ban", t("Block channel (hide everywhere)"), move |_, cx| {
+            store::update_settings(|s| {
+                if !s.blocked_channels.iter().any(|(i, _)| *i == id) {
+                    s.blocked_channels.push((id.clone(), name.clone()));
+                }
+            });
+            toast(cx, t("Channel blocked. Manage in Settings → Content filters"));
+            cx.refresh_windows();
+        }));
+    }
+    items
+}
+
+/// A right click on a channel card opens the same menu as its three-dots button.
+fn channel_right_click(c: &ChannelItem) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let c = c.clone();
+    move |ev, window, cx| {
+        cx.stop_propagation();
+        let mut items = selected_text_item(window, cx);
+        items.extend(channel_menu_items(&c));
+        open_menu(ev.position, items, window, cx);
+    }
+}
+
 pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let id = c.id.clone();
     let subscribed = store::is_subscribed(&c.id);
     let c2 = c.clone();
+    let c3 = c.clone();
     div()
         .id(SharedString::from(format!("ch-{}", c.id)))
         .flex()
@@ -765,6 +912,8 @@ pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement
         .w_full()
         .py_2()
         .cursor_pointer()
+        .group("card")
+        .on_mouse_down(MouseButton::Right, channel_right_click(c))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
@@ -795,6 +944,7 @@ pub fn channel_row(c: &ChannelItem, thumb_w: Pixels, cx: &mut App) -> AnyElement
                 }),
         )
         .child(subscribe_button(SharedString::from(format!("chs-{}", c.id)), &c2, subscribed, cx))
+        .child(menu_button(SharedString::from(format!("chm-{}", c.id)), move || channel_menu_items(&c3), cx))
         .into_any_element()
 }
 
@@ -824,7 +974,7 @@ fn bell_ring(channel_id: &str) -> Option<u64> {
         .map(|(_, serial, _)| *serial)
 }
 
-fn set_subscribed(c: &ChannelItem, on: bool, cx: &mut App) {
+pub(crate) fn set_subscribed(c: &ChannelItem, on: bool, cx: &mut App) {
     if on {
         store::subscribe(&c.id, &c.name, c.avatar.as_deref());
         let mut last = JUST_SUBSCRIBED.lock();
@@ -913,8 +1063,11 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
     let p = pal(cx);
     let id = c.id.clone();
     let subscribed = store::is_subscribed(&c.id);
+    let c2 = c.clone();
     div()
         .id(SharedString::from(format!("cc-{}", c.id)))
+        .relative()
+        .group("card")
         .flex()
         .flex_col()
         .items_center()
@@ -922,6 +1075,7 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
         .w(width)
         .py_4()
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Right, channel_right_click(c))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
@@ -932,6 +1086,14 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
         .child(div().text_base().text_color(p.text).text_center().text_ellipsis().line_clamp(1).child(gpui_kit::base::SelectableText::new(SharedString::from(format!("ccn-{}", c.id)), c.name.clone())))
         .when_some(c.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, s| d.child(div().text_xs().text_color(p.text2).child(s)))
         .child(subscribe_button(SharedString::from(format!("ccs-{}", c.id)), c, subscribed, cx))
+        // the menu button sits in the corner while the pointer is over the card
+        .child(
+            div()
+                .absolute()
+                .top_1()
+                .right_1()
+                .child(menu_button(SharedString::from(format!("ccm-{}", c.id)), move || channel_menu_items(&c2), cx)),
+        )
         .into_any_element()
 }
 

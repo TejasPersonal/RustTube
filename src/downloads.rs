@@ -44,14 +44,34 @@ impl Global for Downloads {}
 
 pub const TRANSCRIPTS: &[(&str, &str)] = &[("txt", "Transcript (.txt)"), ("srt", "Subtitles (.srt)")];
 
-pub const FORMATS: &[(&str, &str)] = &[
-    ("1080", "1080p (recommended)"),
-    ("mp4", "MP4 (H.264 + AAC, 1080p)"),
-    ("best", "Best available (up to 4K, large files)"),
-    ("720", "Up to 720p"),
-    ("480", "Up to 480p"),
-    ("audio", "Audio only"),
+/// Download formats: (id, label, whether the menu starts a new group with it).
+pub const FORMATS: &[(&str, &str, bool)] = &[
+    ("1080", "1080p (recommended)", false),
+    ("mp4", "MP4 (H.264 + AAC, 1080p)", true),
+    ("mp4-720", "MP4 (H.264 + AAC, 720p)", false),
+    ("mp4-480", "MP4 (H.264 + AAC, 480p)", false),
+    ("mp4-360", "MP4 (H.264 + AAC, 360p)", false),
+    ("best", "Best available (up to 4K, large files)", true),
+    ("720", "Up to 720p", false),
+    ("480", "Up to 480p", false),
+    ("audio", "Audio only", true),
 ];
+
+/// Where a video stands in the download list: `Some(true)` once a finished
+/// download's file is still on disk, `Some(false)` while one is queued or running.
+pub fn video_state(id: &str, cx: &App) -> Option<bool> {
+    let d = cx.try_global::<Downloads>()?;
+    let jobs = d.jobs.lock();
+    let mut state = None;
+    for j in jobs.iter().filter(|j| j.video.id == id && !TRANSCRIPTS.iter().any(|(f, _)| *f == j.format)) {
+        match &j.status {
+            JobStatus::Done(path) if std::path::Path::new(path).is_file() => return Some(true),
+            JobStatus::Queued | JobStatus::Running => state = Some(false),
+            _ => {}
+        }
+    }
+    state
+}
 
 /// Starts several downloads, asking for the folder at most once.
 pub fn start_many(videos: Vec<VideoItem>, cx: &mut App) {
@@ -295,10 +315,17 @@ fn ytdlp_format(format: &str) -> String {
         // H.264 + AAC in an MP4 file, which TVs and older players can open (#301).
         // Both fallbacks keep the promise: the first prefers the right codecs in
         // an MP4 container, the second takes a muxed MP4 instead of VP9/AV1.
-        "mp4" => "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/b[height<=1080][ext=mp4]".to_string(),
+        "mp4" => mp4_format(1080),
+        // the smaller MP4 choices, "mp4-720" and so on (#434)
+        f if f.starts_with("mp4-") => mp4_format(f[4..].parse().unwrap_or(1080)),
         "best" => "bv*+ba/b".to_string(),
         h => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
     }
+}
+
+/// The MP4 format selector capped at `height`, see [`ytdlp_format`].
+fn mp4_format(height: u16) -> String {
+    format!("bv*[height<={height}][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/b[height<={height}][ext=mp4]")
 }
 
 fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
@@ -337,8 +364,8 @@ fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progres
 /// videos made for kids.
 #[allow(clippy::too_many_arguments)]
 fn ytdlp_download(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, job: &Job, s: &store::Settings, ytdlp_name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
-        // The MP4 option promises a plain MP4 even when yt-dlp has to merge.
-        let merge_mp4 = job.format == "mp4";
+        // The MP4 options ("mp4", "mp4-720"…) promise a plain MP4 even when yt-dlp has to merge.
+        let merge_mp4 = job.format.starts_with("mp4");
         let res = match ytdlp_run(bin, dir, url, fmt, s, &[], merge_mp4, ytdlp_name, cookies, cancel, progress) {
             Err(e) if e.to_string().contains("403") && !cancel.load(Ordering::SeqCst) => {
                 // a stream URL was refused: retry preferring the HLS formats, which don't need a PO token
@@ -856,6 +883,7 @@ fn repaint_while(flag: &'static AtomicBool, cx: &mut App) {
     .detach();
 }
 
+#[cfg(test)]
 fn download_github_asset((repo, release, name): (&str, &str, &str), dest: &std::path::Path) -> anyhow::Result<()> {
     download_github_asset_progress((repo, release, name), dest, None)
 }
@@ -1103,6 +1131,21 @@ mod format_tests {
         assert!(f.starts_with("bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]"));
         // the muxed fallback is an MP4 too, so the option never returns WebM
         assert!(f.ends_with("/b[height<=1080][ext=mp4]"), "{f}");
+    }
+
+    #[test]
+    fn the_smaller_mp4_choices_keep_the_codecs_and_the_container() {
+        let f = super::ytdlp_format("mp4-720");
+        assert!(f.starts_with("bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]"), "{f}");
+        assert!(f.ends_with("/b[height<=720][ext=mp4]"), "{f}");
+    }
+
+    #[test]
+    fn every_quality_choice_is_capped_at_the_height_in_its_name() {
+        for (id, height) in [("1080", 1080), ("mp4", 1080), ("mp4-720", 720), ("mp4-480", 480), ("mp4-360", 360), ("720", 720), ("480", 480)] {
+            let f = super::ytdlp_format(id);
+            assert!(f.contains(&format!("height<={height}")), "{id}: {f}");
+        }
     }
 
     #[test]

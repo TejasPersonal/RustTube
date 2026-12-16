@@ -2,7 +2,8 @@
 //!
 //! gpui keeps every image it has ever decoded unless an image cache is given, so
 //! browsing for a while grows memory without limit. This cache keeps recently
-//! shown images and frees the rest whenever the user moves to another page.
+//! shown images and frees the rest whenever the user moves to another page, and
+//! while one long page is scrolled, the images that went off screen.
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -183,12 +184,18 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 /// Decoded images above this are freed, least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
+/// On the current page, an image last drawn this long before the newest draw has
+/// scrolled off screen (everything on screen is drawn in the same frame).
+const OFF_SCREEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct Entry {
     item: Slot,
     /// navigation generation in which it was last drawn
     used_gen: u64,
     /// render counter when it was last drawn (orders entries of the same generation)
     used_tick: u64,
+    /// when it was last drawn
+    used_at: std::time::Instant,
     bytes: usize,
 }
 
@@ -196,6 +203,10 @@ pub struct LruImageCache {
     items: HashMap<u64, Entry>,
     gen_: u64,
     tick: u64,
+    /// sum of `bytes` over `items`
+    total: usize,
+    /// a trim of the current page is scheduled
+    trim_pending: bool,
 }
 
 #[derive(Clone)]
@@ -203,7 +214,7 @@ pub struct Images(pub Entity<LruImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) -> Entity<LruImageCache> {
-    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0 });
+    let e = cx.new(|_| LruImageCache { items: HashMap::new(), gen_: 0, tick: 0, total: 0, trim_pending: false });
     cx.set_global(Images(e.clone()));
     // STREAMTUBE_IMAGE_STATS=<file>: write what the cache holds every few seconds (diagnostics)
     if let Some(path) = std::env::var_os("STREAMTUBE_IMAGE_STATS") {
@@ -246,14 +257,38 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
-        let (g, t) = (self.gen_, self.tick);
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let (g, t, now) = (self.gen_, self.tick, std::time::Instant::now());
+        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, used_at: now, bytes: 0 });
         e.used_gen = g;
         e.used_tick = t;
+        e.used_at = now;
         let r = e.item.use_image(window);
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
                 e.bytes = size_of(img);
+                self.total += e.bytes;
+            }
+        }
+        // Scrolling a long page draws new images without navigating, so nothing
+        // else would bring the cache back within budget: free what went off screen
+        // shortly after (once the scroll has settled into a frame).
+        if self.total > BUDGET_BYTES && !self.trim_pending {
+            if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
+                self.trim_pending = true;
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    let _ = cx.update(|cx| {
+                        let freed = images.update(cx, |c, cx| {
+                            c.trim_pending = false;
+                            c.trim_off_screen(cx)
+                        });
+                        // a view that wasn't redrawn may still show a freed picture
+                        if freed {
+                            crate::ui::app::refresh_all_pages(cx);
+                        }
+                    });
+                })
+                .detach();
             }
         }
         r
@@ -261,26 +296,35 @@ impl ImageCache for LruImageCache {
 }
 
 impl LruImageCache {
-    fn total(&self) -> usize {
-        self.items.values().map(|e| e.bytes).sum()
-    }
-
     /// Frees images not drawn on the current page until the cache is within budget.
     fn trim(&mut self, cx: &mut App) -> bool {
-        let mut total = self.total();
-        if total <= BUDGET_BYTES {
+        let gen_ = self.gen_;
+        self.trim_where(|e| e.used_gen < gen_, cx)
+    }
+
+    /// Like `trim`, and also frees images of the current page that were scrolled
+    /// off screen (not drawn in the newest frame).
+    fn trim_off_screen(&mut self, cx: &mut App) -> bool {
+        let Some(newest) = self.items.values().map(|e| e.used_at).max() else { return false };
+        let gen_ = self.gen_;
+        self.trim_where(|e| e.used_gen < gen_ || e.used_at + OFF_SCREEN_AFTER < newest, cx)
+    }
+
+    /// Frees the images `may_free` allows, least recently shown first, until the
+    /// cache is a quarter under budget. Nothing happens while it is within budget.
+    fn trim_where(&mut self, may_free: impl Fn(&Entry) -> bool, cx: &mut App) -> bool {
+        if self.total <= BUDGET_BYTES {
             return false;
         }
-        let gen_ = self.gen_;
-        let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
+        let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| may_free(e)).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
         old.sort_unstable();
         let mut freed = false;
         for (_, _, k) in old {
-            if total <= BUDGET_BYTES * 3 / 4 {
+            if self.total <= BUDGET_BYTES * 3 / 4 {
                 break;
             }
             if let Some(e) = self.items.remove(&k) {
-                total = total.saturating_sub(e.bytes);
+                self.total = self.total.saturating_sub(e.bytes);
                 if let Some(Ok(img)) = e.item.get() {
                     cx.drop_image(img, None);
                 }

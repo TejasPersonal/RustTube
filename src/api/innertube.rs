@@ -73,25 +73,29 @@ fn walk_items(v: &Value, page: &mut Page, node: &mut impl FnMut(&VideoItem, &Val
                 match k.as_str() {
                     "videoRenderer" | "compactVideoRenderer" | "gridVideoRenderer" | "playlistVideoRenderer"
                     | "playlistPanelVideoRenderer" | "videoWithContextRenderer" => {
-                        if let Some(vi) = parse_video_renderer(c) {
+                        if let Some(mut vi) = parse_video_renderer(c) {
+                            vi.feedback_token = super::json::feedback_token(c, &["NOT_INTERESTED"]);
                             node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "reelItemRenderer" => {
-                        if let Some(vi) = parse_reel_item(c) {
+                        if let Some(mut vi) = parse_reel_item(c) {
+                            vi.feedback_token = super::json::feedback_token(c, &["NOT_INTERESTED"]);
                             node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "shortsLockupViewModel" => {
-                        if let Some(vi) = parse_shorts_lockup(c) {
+                        if let Some(mut vi) = parse_shorts_lockup(c) {
+                            vi.feedback_token = super::json::feedback_token(c, &["NOT_INTERESTED"]);
                             node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "tileRenderer" => {
-                        if let Some(v) = parse_tile(c) {
+                        if let Some(mut v) = parse_tile(c) {
+                            v.feedback_token = super::json::feedback_token(c, &["NOT_INTERESTED"]);
                             node(&v, c);
                             page.items.push(Item::Video(v));
                         }
@@ -102,8 +106,9 @@ fn walk_items(v: &Value, page: &mut Page, node: &mut impl FnMut(&VideoItem, &Val
                         }
                     }
                     "lockupViewModel" => {
-                        if let Some(it) = parse_lockup(c) {
-                            if let Item::Video(video) = &it {
+                        if let Some(mut it) = parse_lockup(c) {
+                            if let Item::Video(video) = &mut it {
+                                video.feedback_token = super::json::feedback_token(c, &["NOT_INTERESTED"]);
                                 node(video, c);
                             }
                             page.items.push(it);
@@ -311,6 +316,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         is_upcoming,
         playlist_id: None,
         is_members_only: crate::api::json::is_members_only(r),
+        feedback_token: None,
     })
 }
 

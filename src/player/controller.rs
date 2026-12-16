@@ -31,6 +31,7 @@ pub enum PlayerEvent {
     /// average colour of the picture changed (ambient mode)
     Ambient,
     QueueChanged,
+    Feedback,
 }
 
 /// What a key (or a click on the video) just did, shown over the video the way
@@ -53,6 +54,7 @@ const BACK_CACHE_SIZE: &str = "12MiB";
 
 /// The caption margin (mpv's 720-line scale) while the controls are hidden.
 pub const CAPTION_MARGIN: u32 = 40;
+const CAPTION_SIDE_MARGIN: u32 = 48;
 
 pub struct Player {
     /// where captions sit above the bottom edge (see [`Player::set_caption_margin`])
@@ -65,6 +67,9 @@ pub struct Player {
     in_pip: bool,
     /// the main window is minimized or hidden in the tray (see `set_window_hidden`)
     window_hidden: bool,
+    /// Bumped on every minimize/restore, so a pending "stop decoding" timer of an
+    /// earlier minimize does nothing.
+    hide_generation: u64,
     pub init_error: Option<String>,
     pub video: Option<VideoItem>,
     pub streams: Option<Arc<StreamInfo>>,
@@ -86,7 +91,11 @@ pub struct Player {
     preloaded_until: f64,
     pub volume: f64,
     pub muted: bool,
+    pub rotation: u16,
     pub speed: f64,
+    /// Frame rate of the file mpv plays, kept from the `container-fps` event so
+    /// the quality readout does not query mpv on every render.
+    fps: f64,
     keyboard_feedback: Option<(KeyboardFeedback, Task<()>)>,
     /// counts feedback shown, so each one starts its animation afresh
     feedback_serial: u64,
@@ -124,6 +133,9 @@ pub struct Player {
     /// black bars found in recent frames, for the "Auto" aspect mode
     pub auto_crop: super::aspect::AutoCrop,
     pub loop_video: bool,
+    /// A-B repeat: the start and end of the looped section, in seconds.
+    pub ab_a: Option<f64>,
+    pub ab_b: Option<f64>,
     pub loop_queue: bool,
     load_serial: u64,
     last_progress_save: f64,
@@ -141,7 +153,6 @@ pub struct Player {
     playback_timing: Option<(&'static str, Instant)>,
     recovering_picture: bool,
     pub channel_id: Option<String>,
-    pub last_activity: std::time::Instant,
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
@@ -282,6 +293,7 @@ impl Player {
             foreground: true,
             in_pip: false,
             window_hidden: false,
+            hide_generation: 0,
             init_error: None,
             video: None,
             streams: None,
@@ -302,7 +314,9 @@ impl Player {
             preloaded_until: 0.0,
             volume: s.volume,
             muted: false,
+            rotation: 0,
             speed: s.default_speed,
+            fps: 0.0,
             boost: None,
             keyboard_feedback: None,
             feedback_serial: 0,
@@ -332,6 +346,8 @@ impl Player {
             ambient_tick: 0,
             auto_crop: Default::default(),
             loop_video: s.loop_video,
+            ab_a: None,
+            ab_b: None,
             loop_queue: false,
             load_serial: 0,
             history_report: None,
@@ -348,7 +364,6 @@ impl Player {
             playback_timing: None,
             recovering_picture: false,
             channel_id: None,
-            last_activity: std::time::Instant::now(),
             audio_track: None,
             show_stats: false,
         }
@@ -359,10 +374,11 @@ impl Player {
         self
     }
 
-    /// True while mpv is actually progressing through a video.
+    /// Keep the display awake during video, including temporary buffering.
     fn should_inhibit_idle(&self) -> bool {
         self.mpv.is_some()
             && self.video.is_some()
+            && !self.audio_only
             && !self.loading
             && !self.paused
             && !self.eof
@@ -370,18 +386,34 @@ impl Player {
     }
 
     fn sync_idle(&self, cx: &mut App) {
-        if self.in_pip || self.foreground && crate::ui::pip::handle(cx).is_none() {
-            crate::idle_inhibit::set_playing(cx, self.should_inhibit_idle());
+        if self.foreground || self.in_pip {
+            let playing = self.should_inhibit_idle();
+            crate::idle_inhibit::set_playing(
+                cx,
+                self.foreground.then_some(playing && !self.in_pip),
+                self.in_pip.then_some(playing),
+            );
         }
     }
 
     pub(crate) fn set_foreground(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.foreground && !active {
+            crate::idle_inhibit::set_playing(cx, Some(false), None);
+        }
         self.foreground = active;
         self.update_video_output(cx);
     }
 
     pub(crate) fn set_in_pip(&mut self, in_pip: bool, cx: &mut Context<Self>) {
         self.in_pip = in_pip;
+        if !in_pip {
+            // Switch the request back to the main window in the same update.
+            crate::idle_inhibit::set_playing(
+                cx,
+                self.foreground.then_some(self.should_inhibit_idle()),
+                Some(false),
+            );
+        }
         self.update_video_output(cx);
     }
 
@@ -401,11 +433,47 @@ impl Player {
 
     /// Background play with the window minimized or in the tray: audio goes on,
     /// video decoding stops until the window is back.
+    /// Decoding stops only after the window has stayed hidden for a while:
+    /// turning video back on makes mpv refetch and rebuffer it, so a quick
+    /// minimize and restore would otherwise stall on a black picture (#427).
     pub(crate) fn set_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.window_hidden != hidden {
-            self.window_hidden = hidden;
-            self.update_video_output(cx);
+        const STOP_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+        self.hide_generation = self.hide_generation.wrapping_add(1);
+        if !hidden {
+            if self.window_hidden {
+                self.window_hidden = false;
+                self.update_video_output(cx);
+            }
+            return;
         }
+        if self.window_hidden {
+            return;
+        }
+        let generation = self.hide_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STOP_VIDEO_AFTER).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.hide_generation == generation && !p.window_hidden {
+                    p.window_hidden = true;
+                    p.update_video_output(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Live tests: the window's hidden state without the wait `set_window_hidden` has.
+    #[cfg(test)]
+    pub(crate) fn hide_window_now(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.hide_generation = self.hide_generation.wrapping_add(1);
+        self.window_hidden = hidden;
+        self.update_video_output(cx);
+    }
+
+    /// Live tests: whether a picture is ready to paint.
+    #[cfg(test)]
+    pub(crate) fn has_frame(&self) -> bool {
+        self.frame.is_some()
     }
 
     fn update_video_output(&mut self, cx: &mut Context<Self>) {
@@ -414,8 +482,14 @@ impl Player {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
         if !visible {
-            if let Some(frame) = self.frame.take() {
-                cx.drop_image(frame, None);
+            // A minimized window keeps its last picture: when it comes back, that shows
+            // while mpv reopens the video track, instead of a black frame (#586). A
+            // background tab lets go of it (there can be several).
+            let keep_last = self.foreground && self.window_hidden && !self.audio_only;
+            if !keep_last {
+                if let Some(frame) = self.frame.take() {
+                    cx.drop_image(frame, None);
+                }
             }
             for frame in self.old_frames.drain(..) {
                 cx.drop_image(frame, None);
@@ -519,6 +593,7 @@ impl Player {
             Ok(m) => {
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
+                self.apply_ab_loop();
                 let generation = self.engine_generation;
                 cx.spawn(async move |this, cx| {
                     use futures::StreamExt;
@@ -631,6 +706,8 @@ impl Player {
                 }
             }
             MpvEvent::FileLoaded => {
+                // one read per file: the property event keeps it current afterwards
+                self.fps = self.mpv.as_ref().and_then(|m| m.get_f64("container-fps")).unwrap_or(0.0);
                 if self.video.as_ref().is_some_and(|v| v.is_short) {
                     self.cache_time = 0.0;
                 }
@@ -734,6 +811,7 @@ impl Player {
                     }
                     ("speed", PropValue::Double(s)) => self.speed = s,
                     ("volume", PropValue::Double(v)) => self.volume = v,
+                    ("container-fps", PropValue::Double(f)) => self.fps = f,
                     // a SponsorBlock mute segment isn't the user muting: keep `muted` the
                     // user's own choice, or leaving the segment never unmutes (#322)
                     ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
@@ -746,7 +824,7 @@ impl Player {
                     cx.notify();
                 }
             }
-            MpvEvent::Shutdown => {}
+            MpvEvent::Shutdown => self.mpv = None,
         }
         if tracked {
             self.sync_idle(cx);
@@ -1161,6 +1239,7 @@ impl Player {
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
         self.playback_timing = std::env::var_os("STREAMTUBE_PLAYBACK_TIMING").map(|_| ("open", Instant::now()));
@@ -1191,6 +1270,8 @@ impl Player {
         self.last_progress_save = 0.0;
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.eof = false;
+        self.ab_a = None;
+        self.ab_b = None;
         self.segments.clear();
         self.skipped.clear();
         self.sb_prompt = None;
@@ -1208,6 +1289,7 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
+        self.apply_ab_loop();
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
         self.hold_picture = Some(mpv.presented_frames());
@@ -1432,6 +1514,7 @@ impl Player {
         self.cache_time = 0.0;
         self.preloaded_until = 0.0;
         self.frame_progress = None;
+        self.fps = 0.0;
         self.set_playback_ready(false, cx);
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         if let Some(("open", started)) = self.playback_timing {
@@ -1492,7 +1575,7 @@ impl Player {
             return;
         };
         let was_paused = self.paused;
-        let mut opts = vec![format!("speed={}", self.speed)];
+        let mut opts = vec![format!("speed={}", self.speed), format!("video-rotate={}", self.rotation)];
         if self.recovering_picture {
             opts.push("hwdec=no".into());
         } else if info.hls_only && !info.is_live {
@@ -1552,10 +1635,11 @@ impl Player {
     fn apply_caption_style(&self) {
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
-        mpv.set("sub-font-size", &s.caption_size.to_string());
+        mpv.set("sub-font-size", &s.caption_size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX).to_string());
         mpv.set("sub-font", caption_font(&s.caption_font));
         mpv.set("sub-bold", "no");
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
+        self.apply_caption_align(&s.caption_align);
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
         if s.caption_background {
             mpv.set("sub-border-style", "background-box");
@@ -1580,6 +1664,27 @@ impl Player {
     /// Re-applies the caption look after a caption setting changed.
     pub fn restyle_captions(&self) {
         self.apply_caption_style();
+    }
+
+    /// Moves the captions to one side (or the middle) right away, without saving.
+    pub fn set_caption_align_live(&self, key: &str) {
+        self.apply_caption_align(key);
+    }
+
+    fn apply_caption_align(&self, key: &str) {
+        let Some(mpv) = &self.mpv else { return };
+        // mpv's own side margin, read once before it is ever changed
+        static MARGIN_X: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let default_margin = MARGIN_X.get_or_init(|| mpv.get_string("sub-margin-x").unwrap_or_else(|| "25".into()));
+        let (align, side) = caption_align_x(key);
+        mpv.set("sub-align-x", align);
+        mpv.set("sub-margin-x", &side.map_or_else(|| default_margin.clone(), |m| m.to_string()));
+    }
+
+    pub fn set_caption_size_live(&self, size: u32) {
+        if let Some(mpv) = &self.mpv {
+            mpv.set("sub-font-size", &size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX).to_string());
+        }
     }
 
     /// Re-applies settings that affect the current playback.
@@ -1619,7 +1724,8 @@ impl Player {
         let _ = mpv.command(&["sub-remove"]);
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
             let url = if !info.is_live {
-                crate::player::proxy::local_caption(&c.url)
+                // mpv 0.42+ built with subrandr renders YouTube's styled srv3 captions; others get plain text.
+                crate::player::proxy::local_caption(c, mpv.get_string("subrandr-version").is_some())
             } else if crate::store::proxy_setting().is_some() {
                 crate::player::proxy::local_pass(&c.url)
             } else {
@@ -1714,14 +1820,10 @@ impl Player {
     }
 
     pub fn available_qualities(&self) -> Vec<u32> {
-        let mut q: Vec<u32> = self
-            .streams
+        self.streams
             .as_ref()
-            .map(|s| s.video.iter().filter(|f| f.height > 0).map(streams::fmt_class).collect())
-            .unwrap_or_default();
-        q.sort_unstable_by(|a, b| b.cmp(a));
-        q.dedup();
-        q
+            .map(|s| quality_options(s).into_iter().map(|(q, _)| q).collect())
+            .unwrap_or_default()
     }
 
     pub fn audio_tracks(&self) -> Vec<String> {
@@ -1740,6 +1842,19 @@ impl Player {
             return 0;
         }
         streams::quality_class(self.video_size.0 as u32, self.video_size.1 as u32)
+    }
+
+    /// Frame rate mpv is playing, for the "60fps" quality readout.
+    pub fn current_fps(&self) -> f64 {
+        self.fps
+    }
+
+    /// Highest frame rate offered at a quality class, for the quality menu.
+    pub fn quality_fps(&self, q: u32) -> f64 {
+        self.streams
+            .as_ref()
+            .and_then(|s| quality_options(s).into_iter().find(|(class, _)| *class == q).map(|(_, fps)| fps))
+            .unwrap_or(0.0)
     }
 
     /// Playback details for the "Stats for nerds" overlay, read from mpv.
@@ -1941,6 +2056,7 @@ impl Player {
                 feedback
             }
         };
+        let hide_serial = self.feedback_serial;
         let shown = match feedback {
             // youtube.com's bezel animation lasts half a second
             KeyboardFeedback::Play | KeyboardFeedback::Pause | KeyboardFeedback::Mute(_) => 600,
@@ -1949,11 +2065,15 @@ impl Player {
         let hide = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(shown)).await;
             let _ = this.update(cx, |player, cx| {
-                player.keyboard_feedback = None;
-                cx.notify();
+                if player.feedback_serial == hide_serial {
+                    player.keyboard_feedback = None;
+                    cx.emit(PlayerEvent::Feedback);
+                    cx.notify();
+                }
             });
         });
         self.keyboard_feedback = Some((feedback, hide));
+        cx.emit(PlayerEvent::Feedback);
         cx.notify();
     }
 
@@ -2056,6 +2176,12 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, s: f64) {
+        self.set_speed_live(s);
+        self.save_speed();
+    }
+
+    /// Applies a speed without saving it: the slider calls this on every move.
+    pub(super) fn set_speed_live(&mut self, s: f64) {
         let s = (s * 100.0).round() / 100.0;
         let s = s.clamp(0.1, 5.0);
         self.boost = None;
@@ -2063,13 +2189,17 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_f64("speed", s);
         }
+    }
+
+    /// Remembers the current speed as the last one and for the channel.
+    pub(super) fn save_speed(&self) {
         let settings = store::settings_snapshot();
         if settings.remember_speed {
-            store::update_settings(|st| st.last_speed = Some(s));
+            store::update_settings(|st| st.last_speed = Some(self.speed));
         }
         if settings.remember_speed_per_channel {
             if let Some(c) = &self.channel_id {
-                store::set_channel_speed(c, s);
+                store::set_channel_speed(c, self.speed);
             }
         }
     }
@@ -2164,8 +2294,107 @@ impl Player {
         self.set_speed(next * 0.25);
     }
 
+    pub fn set_rotation(&mut self, degrees: u16) {
+        self.rotation = degrees;
+        if let Some(mpv) = &self.mpv {
+            mpv.set("video-rotate", &degrees.to_string());
+        }
+    }
+
     pub fn set_loop(&mut self, l: bool) {
         self.loop_video = l;
+    }
+
+    /// A live stream has no fixed timeline to loop a section of.
+    pub fn is_live(&self) -> bool {
+        self.streams.as_ref().is_some_and(|s| s.is_live)
+            || self.video.as_ref().is_some_and(|v| v.is_live)
+    }
+
+    /// The A-B loop, once both points are set: `(start, end)` in seconds.
+    pub fn ab_loop(&self) -> Option<(f64, f64)> {
+        ab_range(self.ab_a, self.ab_b)
+    }
+
+    /// Sets the A point at the current position, or moves it there.
+    pub fn ab_mark_a(&mut self, cx: &mut Context<Self>) {
+        if self.is_live() {
+            toast(cx, translate("A-B repeat is not available on live streams"));
+            return;
+        }
+        let a = clamp_ab_point(self.time, self.duration);
+        self.ab_a = Some(a);
+        // A moved past B: keep A and ask for B again instead of looping backwards.
+        if self.ab_b.is_some_and(|b| ab_range(Some(a), Some(b)).is_none()) {
+            self.ab_b = None;
+        }
+        self.apply_ab_loop();
+        let a_label = crate::api::json::format_duration(a as u64);
+        if let Some(b) = self.ab_b {
+            let b_label = crate::api::json::format_duration(b as u64);
+            toast(cx, tf!("Repeating {0} to {1}", a_label, b_label));
+        } else {
+            toast(cx, tf!("A at {0}. Mark B to repeat.", a_label));
+        }
+        cx.notify();
+    }
+
+    /// Sets the B point at the current position and starts looping.
+    pub fn ab_mark_b(&mut self, cx: &mut Context<Self>) {
+        if self.is_live() {
+            toast(cx, translate("A-B repeat is not available on live streams"));
+            return;
+        }
+        let Some(a) = self.ab_a else {
+            toast(cx, translate("Mark A first"));
+            return;
+        };
+        let b = clamp_ab_point(self.time, self.duration);
+        if b - a < AB_MIN_LEN {
+            toast(cx, translate("B must come after A"));
+            return;
+        }
+        self.ab_b = Some(b);
+        self.apply_ab_loop();
+        toast(
+            cx,
+            tf!(
+                "Repeating {0} to {1}",
+                crate::api::json::format_duration(a as u64),
+                crate::api::json::format_duration(b as u64)
+            ),
+        );
+        cx.notify();
+    }
+
+    pub fn ab_clear(&mut self, cx: &mut Context<Self>) {
+        if self.ab_a.is_none() && self.ab_b.is_none() {
+            return;
+        }
+        self.ab_a = None;
+        self.ab_b = None;
+        self.apply_ab_loop();
+        toast(cx, translate("A-B repeat off"));
+        cx.notify();
+    }
+
+    /// Pushes the A-B points to mpv; mpv jumps from B back to A itself.
+    fn apply_ab_loop(&self) {
+        let Some(m) = &self.mpv else { return };
+        match (self.ab_a, self.ab_b) {
+            (Some(a), Some(b)) if b > a => {
+                m.set("ab-loop-a", &format!("{a:.3}"));
+                m.set("ab-loop-b", &format!("{b:.3}"));
+            }
+            (Some(a), _) => {
+                m.set("ab-loop-a", &format!("{a:.3}"));
+                m.set("ab-loop-b", "no");
+            }
+            _ => {
+                m.set("ab-loop-a", "no");
+                m.set("ab-loop-b", "no");
+            }
+        }
     }
 
     pub fn frame_step(&mut self, forward: bool) {
@@ -2200,9 +2429,13 @@ impl Player {
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
+        self.ab_a = None;
+        self.ab_b = None;
+        self.apply_ab_loop();
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.fps = 0.0;
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
@@ -2619,7 +2852,24 @@ pub fn pick_caption(info: &StreamInfo, pref: &str) -> Option<usize> {
 /// the nearest match when one isn't installed.
 /// Caption looks offered in Settings and in the player's Subtitles/CC options, as (value, label).
 pub const CAPTION_FONTS: &[(&str, &str)] = &[("sans", "Sans-serif"), ("serif", "Serif"), ("mono", "Monospace"), ("casual", "Casual")];
-pub const CAPTION_SIZES: &[(u32, &str)] = &[(30, "Small"), (40, "Medium"), (52, "Large"), (64, "Extra large")];
+pub const CAPTION_SIZE_MIN: u32 = 22;
+pub const CAPTION_SIZE_MAX: u32 = 64;
+const CAPTION_SIZE_REFERENCE: u32 = 40;
+
+pub fn caption_size_at(frac: f32) -> u32 {
+    let span = (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32;
+    CAPTION_SIZE_MIN + (frac.clamp(0.0, 1.0) * span).round() as u32
+}
+
+pub fn caption_size_frac(size: u32) -> f32 {
+    let size = size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
+    (size - CAPTION_SIZE_MIN) as f32 / (CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) as f32
+}
+
+pub fn caption_size_percent(size: u32) -> u32 {
+    let size = size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
+    (size as f32 * 100.0 / CAPTION_SIZE_REFERENCE as f32).round() as u32
+}
 pub const CAPTION_COLORS: &[(u32, &str)] = &[
     (0xFFFFFF, "White"),
     (0xFFFF00, "Yellow"),
@@ -2632,6 +2882,36 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
+pub const CAPTION_ALIGNS: &[(&str, &str)] = &[("left", "Left"), ("center", "Center"), ("right", "Right")];
+
+/// The three places of the alignment slider: its left third, middle third and right third.
+pub fn caption_align_at(frac: f32) -> &'static str {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac < 1.0 / 3.0 {
+        "left"
+    } else if frac > 2.0 / 3.0 {
+        "right"
+    } else {
+        "center"
+    }
+}
+
+/// Where the slider's knob sits for a saved alignment (unknown values read as the middle).
+pub fn caption_align_frac(key: &str) -> f32 {
+    match key {
+        "left" => 0.0,
+        "right" => 1.0,
+        _ => 0.5,
+    }
+}
+
+fn caption_align_x(key: &str) -> (&'static str, Option<u32>) {
+    match key {
+        "left" => ("left", Some(CAPTION_SIDE_MARGIN)),
+        "right" => ("right", Some(CAPTION_SIDE_MARGIN)),
+        _ => ("center", None),
+    }
+}
 
 pub fn caption_font(key: &str) -> &'static str {
     if cfg!(windows) {
@@ -2669,6 +2949,99 @@ fn premature_eof(position: f64, duration: f64) -> bool {
         && duration.is_finite()
         && duration > 0.0
         && duration - position > (duration * 0.02).clamp(1.0, 2.0)
+}
+
+/// Formats the quality menu can offer: adaptive video when the response has
+/// it, otherwise the muxed ones (yt-dlp or a response with no video-only
+/// tracks). Mixed lists stay on the adaptive formats, which is what playback
+/// picks whenever they exist.
+fn quality_formats(info: &StreamInfo) -> &[StreamFormat] {
+    if info.video.is_empty() { &info.muxed } else { &info.video }
+}
+
+/// One (class, highest frame rate) entry per resolution, best first.
+fn quality_options(info: &StreamInfo) -> Vec<(u32, f64)> {
+    let mut options: Vec<(u32, f64)> = Vec::new();
+    for f in quality_formats(info).iter().filter(|f| f.height > 0) {
+        let class = streams::fmt_class(f);
+        match options.iter_mut().find(|(q, _)| *q == class) {
+            Some((_, fps)) => *fps = fps.max(f.fps as f64),
+            None => options.push((class, f.fps as f64)),
+        }
+    }
+    options.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    options
+}
+
+#[cfg(test)]
+mod quality_options_tests {
+    use super::{quality_formats, quality_options};
+    use crate::api::types::{StreamFormat, StreamInfo};
+
+    fn fmt(height: u32, fps: u32) -> StreamFormat {
+        StreamFormat { height, width: height * 16 / 9, fps, ..Default::default() }
+    }
+
+    #[test]
+    fn adaptive_formats_fill_the_menu_and_win_over_muxed() {
+        let info = StreamInfo {
+            video: vec![fmt(1080, 60), fmt(720, 30), fmt(1080, 30)],
+            muxed: vec![fmt(360, 30)],
+            ..Default::default()
+        };
+        assert_eq!(quality_formats(&info).len(), 3);
+        assert_eq!(quality_formats(&info)[0].height, 1080);
+        assert_eq!(quality_options(&info), vec![(1080, 60.0), (720, 30.0)]);
+    }
+
+    #[test]
+    fn muxed_formats_fill_the_menu_without_adaptive_video() {
+        let info = StreamInfo { muxed: vec![fmt(720, 30), fmt(1080, 60), fmt(1080, 30)], ..Default::default() };
+        assert_eq!(quality_formats(&info).len(), 3);
+        assert_eq!(quality_formats(&info)[0].height, 720);
+        assert_eq!(quality_options(&info), vec![(1080, 60.0), (720, 30.0)]);
+    }
+
+    #[test]
+    fn an_empty_response_offers_nothing() {
+        assert!(quality_options(&StreamInfo::default()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ab_repeat_tests {
+    #[::core::prelude::v1::test]
+    fn clamps_points_to_the_video() {
+        assert_eq!(super::clamp_ab_point(-1.0, 60.0), 0.0);
+        assert_eq!(super::clamp_ab_point(75.0, 60.0), 60.0);
+        assert_eq!(super::clamp_ab_point(12.0, 0.0), 12.0);
+        assert_eq!(super::clamp_ab_point(-2.0, 0.0), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn needs_both_points_and_a_usable_section() {
+        assert_eq!(super::ab_range(None, Some(4.0)), None);
+        assert_eq!(super::ab_range(Some(2.0), None), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(2.2)), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(1.0)), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(2.5)), Some((2.0, 2.5)));
+    }
+}
+
+fn rotation_for_video(current_id: Option<&str>, next_id: &str, rotation: u16) -> u16 {
+    if current_id == Some(next_id) { rotation } else { 0 }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::rotation_for_video;
+
+    #[test]
+    fn rotation_belongs_to_the_current_video() {
+        assert_eq!(rotation_for_video(Some("a"), "a", 270), 270);
+        assert_eq!(rotation_for_video(Some("a"), "b", 270), 0);
+        assert_eq!(rotation_for_video(None, "b", 270), 0);
+    }
 }
 
 #[cfg(test)]
@@ -2709,9 +3082,9 @@ mod caption_tests {
         let info = StreamInfo {
             original_language: Some("ja".into()),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English".into(), url: String::new(), json3_url: None, auto: false },
-                CaptionTrack { lang: "ja".into(), name: "Japanese (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "ja".into(), name: "Japanese".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English".into(), auto: false, ..Default::default() },
+                CaptionTrack { lang: "ja".into(), name: "Japanese (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "ja".into(), name: "Japanese".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -2725,8 +3098,8 @@ mod caption_tests {
             title: "Ev Genci Nedir? Gençler Neden Çalışmıyor?".into(),
             description: "Bu bölümde yeni neslin sorunlarını konuşuyoruz. https://instagram.com/test".into(),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -2737,8 +3110,8 @@ mod caption_tests {
             title: "How Rockets Work and Why They Don't Fall".into(),
             description: "In this video we explain how orbital mechanics work for beginners.".into(),
             captions: vec![
-                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), url: String::new(), json3_url: None, auto: true },
-                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), url: String::new(), json3_url: None, auto: false },
+                CaptionTrack { lang: "en".into(), name: "English (auto-generated)".into(), auto: true, ..Default::default() },
+                CaptionTrack { lang: "tr".into(), name: "Turkish".into(), auto: false, ..Default::default() },
             ],
             ..Default::default()
         };
@@ -2751,6 +3124,27 @@ fn clamp_seek(t: f64, duration: f64) -> f64 {
         t.clamp(0.0, (duration - 0.1).max(0.0))
     } else {
         t.max(0.0)
+    }
+}
+
+/// Shortest section A-B repeat accepts: a shorter one would retrigger the seek
+/// constantly and sound like a stutter.
+const AB_MIN_LEN: f64 = 0.5;
+
+/// Keeps an A-B point inside the video, or at a non-negative time while the
+/// duration isn't known yet (live streams and the first moments of a load).
+fn clamp_ab_point(t: f64, duration: f64) -> f64 {
+    if duration > 0.0 {
+        t.clamp(0.0, duration)
+    } else {
+        t.max(0.0)
+    }
+}
+
+fn ab_range(a: Option<f64>, b: Option<f64>) -> Option<(f64, f64)> {
+    match (a, b) {
+        (Some(a), Some(b)) if b - a >= AB_MIN_LEN => Some((a, b)),
+        _ => None,
     }
 }
 
@@ -2899,5 +3293,102 @@ mod queue_extend_tests {
         assert_eq!((q[0].id.as_str(), q[1].id.as_str(), q[2].id.as_str()), ("v0", "v1", "v2"));
         let unique: std::collections::HashSet<&str> = q.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(unique.len(), 250);
+    }
+}
+
+#[cfg(test)]
+mod caption_size_tests {
+    use super::{CAPTION_SIZE_MAX, CAPTION_SIZE_MIN, caption_size_at, caption_size_frac, caption_size_percent};
+
+    #[test]
+    fn the_ends_of_the_slider_are_the_limits() {
+        assert_eq!(caption_size_at(0.0), CAPTION_SIZE_MIN);
+        assert_eq!(caption_size_at(1.0), CAPTION_SIZE_MAX);
+        assert_eq!(caption_size_at(-3.0), CAPTION_SIZE_MIN);
+        assert_eq!(caption_size_at(7.0), CAPTION_SIZE_MAX);
+    }
+
+    #[test]
+    fn the_smallest_size_is_a_quarter_below_the_old_small() {
+        assert!((CAPTION_SIZE_MIN as f32 - 30.0 * 0.75).abs() <= 0.5);
+        assert_eq!(CAPTION_SIZE_MAX, 64);
+    }
+
+    #[test]
+    fn every_size_survives_a_round_trip() {
+        for size in CAPTION_SIZE_MIN..=CAPTION_SIZE_MAX {
+            assert_eq!(caption_size_at(caption_size_frac(size)), size);
+        }
+    }
+
+    #[test]
+    fn the_old_presets_stay_inside_the_range() {
+        for size in [30, 40, 52, 64] {
+            assert_eq!(caption_size_at(caption_size_frac(size)), size);
+        }
+    }
+
+    #[test]
+    fn saved_sizes_outside_the_range_are_clamped() {
+        assert_eq!(caption_size_frac(5), 0.0);
+        assert_eq!(caption_size_frac(500), 1.0);
+    }
+
+    #[test]
+    fn the_default_size_reads_as_a_hundred_percent() {
+        assert_eq!(caption_size_percent(40), 100);
+        assert_eq!(caption_size_percent(CAPTION_SIZE_MAX), 160);
+    }
+}
+
+#[cfg(test)]
+mod caption_align_tests {
+    use super::{CAPTION_ALIGNS, CAPTION_SIDE_MARGIN, caption_align_at, caption_align_frac, caption_align_x};
+    use crate::store::Settings;
+
+    #[test]
+    fn the_sides_get_a_margin_and_the_middle_keeps_the_default() {
+        assert_eq!(caption_align_x("left"), ("left", Some(CAPTION_SIDE_MARGIN)));
+        assert_eq!(caption_align_x("right"), ("right", Some(CAPTION_SIDE_MARGIN)));
+        assert_eq!(caption_align_x("center"), ("center", None));
+    }
+
+    #[test]
+    fn unknown_values_fall_back_to_the_middle() {
+        assert_eq!(caption_align_x(""), ("center", None));
+        assert_eq!(caption_align_x("top"), ("center", None));
+    }
+
+    #[test]
+    fn every_listed_position_maps_to_itself() {
+        for (key, _) in CAPTION_ALIGNS {
+            assert_eq!(caption_align_x(key).0, *key);
+        }
+    }
+
+    #[test]
+    fn the_slider_has_three_equal_places() {
+        assert_eq!(caption_align_at(0.0), "left");
+        assert_eq!(caption_align_at(0.3), "left");
+        assert_eq!(caption_align_at(0.5), "center");
+        assert_eq!(caption_align_at(0.7), "right");
+        assert_eq!(caption_align_at(1.0), "right");
+        assert_eq!(caption_align_at(-2.0), "left");
+        assert_eq!(caption_align_at(9.0), "right");
+    }
+
+    #[test]
+    fn the_knob_snaps_to_the_place_it_is_in() {
+        for (key, _) in CAPTION_ALIGNS {
+            assert_eq!(caption_align_at(caption_align_frac(key)), *key);
+        }
+        assert_eq!(caption_align_frac("top"), 0.5);
+    }
+
+    #[test]
+    fn captions_start_centered_and_old_settings_files_read_as_centered() {
+        assert_eq!(Settings::default().caption_align, "center");
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.caption_align, "center");
     }
 }

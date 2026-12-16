@@ -5602,7 +5602,7 @@ dependencies = [
 
 [[package]]
 name = "rusttube"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5633,6 +5633,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "windows 0.62.2",
+ "x11rb",
  "zbus 5.19.0",
 ]
 

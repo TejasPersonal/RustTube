@@ -121,13 +121,90 @@ pub fn account() -> Option<Account> {
     stored_account()
 }
 
+/// Signs every account out of this device, like youtube.com's "Sign out".
 pub fn sign_out() {
     crate::incognito::set(false);
     let mut s = state().lock();
     *s = None;
     persist(&s);
+    let mut saved = saved().lock();
+    saved.clear();
+    persist_saved(&saved);
     crate::api::streams::clear_cache();
 }
+
+/// Accounts signed in on this device besides the active one, so switching
+/// between them doesn't need another sign-in (youtube.com's "Switch account").
+fn saved() -> &'static Mutex<Vec<Stored>> {
+    static S: std::sync::OnceLock<Mutex<Vec<Stored>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut list: Vec<Stored> = crate::store::kv_get("auth_accounts").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        list.retain(|s| !s.refresh_token.is_empty());
+        Mutex::new(list)
+    })
+}
+
+fn persist_saved(list: &[Stored]) {
+    crate::store::kv_set("auth_accounts", &serde_json::to_string(list).unwrap_or_default());
+}
+
+fn same_account(a: &Stored, b: &Stored) -> bool {
+    if a.refresh_token == b.refresh_token {
+        return true;
+    }
+    match (&a.account, &b.account) {
+        (Some(x), Some(y)) => match (&x.handle, &y.handle) {
+            (Some(h1), Some(h2)) if !h1.is_empty() => h1 == h2,
+            (None, None) => !x.name.is_empty() && x.name == y.name,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Makes `next` the active account; the one it replaces stays signed in on the
+/// device. A session started fresh, so requests for the old account are dropped.
+fn make_active(mut next: Stored) {
+    crate::incognito::set(false);
+    next.session = Arc::new(());
+    if next.history_key.is_none() {
+        next.history_key = Some(rand::random());
+    }
+    let mut active = state().lock();
+    let mut saved = saved().lock();
+    // signing the same account in again keeps its local history
+    if let Some(key) = saved.iter().chain(active.iter()).find(|s| same_account(s, &next)).and_then(|s| s.history_key) {
+        next.history_key = Some(key);
+    }
+    saved.retain(|s| !same_account(s, &next));
+    if let Some(prev) = active.take().filter(|p| !p.refresh_token.is_empty() && !same_account(p, &next)) {
+        saved.insert(0, prev);
+    }
+    *active = Some(next);
+    persist(&active);
+    persist_saved(&saved);
+    crate::api::streams::clear_cache();
+}
+
+/// The other accounts signed in on this device, most recently used first.
+pub fn other_accounts() -> Vec<Account> {
+    saved().lock().iter().map(|s| s.account.clone().unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() })).collect()
+}
+
+/// Switches to the `index`th of [`other_accounts`].
+pub fn switch_to(index: usize) -> Option<Account> {
+    let next = {
+        let mut saved = saved().lock();
+        if index >= saved.len() {
+            return None;
+        }
+        saved.remove(index)
+    };
+    let account = next.account.clone();
+    make_active(next);
+    account
+}
+
 
 fn oauth_post(url: &str, body: Value) -> Result<(u16, Value)> {
     http::post_json_status(url, &body, &[("User-Agent", TV_UA)])
@@ -181,9 +258,7 @@ pub struct LoginGrant {
 impl LoginGrant {
     /// Activate only after the caller confirms this sign-in attempt is still open.
     pub fn activate(self) -> Account {
-        crate::incognito::set(false);
-        let mut active = state().lock();
-        *active = Some(Stored {
+        make_active(Stored {
             access_token: self.access_token,
             refresh_token: self.refresh_token,
             expires_at: self.expires_at,
@@ -191,8 +266,6 @@ impl LoginGrant {
             session: Arc::new(()),
             history_key: Some(rand::random()),
         });
-        persist(&active);
-        crate::api::streams::clear_cache();
         self.account
     }
 }
@@ -283,7 +356,7 @@ pub fn tv_call(endpoint: &str, body: Value) -> Result<Value> {
     tv_call_for_session(endpoint, body, None)
 }
 
-fn tv_call_for_session(endpoint: &str, mut body: Value, session: Option<&Arc<()>>) -> Result<Value> {
+fn tv_call_for_session(endpoint: &str, body: Value, session: Option<&Arc<()>>) -> Result<Value> {
     anyhow::ensure!(session.is_none_or(is_current_session), "YouTube account changed");
     let token = access_token().ok_or_else(|| anyhow!("not signed in"))?;
     anyhow::ensure!(session.is_none_or(is_current_session), "YouTube account changed");
@@ -612,11 +685,15 @@ pub fn subscriptions_videos(max_pages: usize) -> Result<(Vec<VideoItem>, Option<
 
 /// Which local subscriptions came from which account, so that signing in with
 /// another account takes the previous account's channels out of the local list.
-/// Channels followed locally (signed out) are not in it and stay.
+/// Channels followed locally (signed out) are not in it and stay, and so do the
+/// ones in `local`: the account follows them too, but they were in the local list
+/// before the account's first sync, so another account must not take them away (#465).
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct AccountSubscriptions {
     account: String,
     channels: Vec<String>,
+    #[serde(default)]
+    local: Vec<String>,
 }
 
 const ACCOUNT_SUBSCRIPTIONS: &str = "account_subscriptions";
@@ -638,26 +715,34 @@ fn save_account_subscriptions(record: &AccountSubscriptions) {
 }
 
 /// What a sync does to the local list: the previous account's channels that the
-/// current account doesn't follow go, and the record now lists `current`'s.
-fn plan_account_switch(previous: Option<&AccountSubscriptions>, account: &str, current: &[String]) -> (Vec<String>, AccountSubscriptions) {
+/// current account doesn't follow go, unless they were followed locally before that
+/// account synced, and the record now lists `current`'s. `subscribed` is the local
+/// list as it stands before this sync.
+fn plan_account_switch(previous: Option<&AccountSubscriptions>, account: &str, current: &[String], subscribed: &dyn Fn(&str) -> bool) -> (Vec<String>, AccountSubscriptions) {
     let mut channels: Vec<String> = current.to_vec();
     let mut remove = Vec::new();
+    let local: Vec<String>;
     match previous {
         Some(prev) if prev.account != account => {
-            remove = prev.channels.iter().filter(|c| !current.contains(c)).cloned().collect();
+            remove = prev.channels.iter().filter(|c| !current.contains(c) && !prev.local.contains(c)).cloned().collect();
+            // the local list's own channels: not added by the previous account's sync
+            local = current.iter().filter(|c| subscribed(c) && (!prev.channels.contains(c) || prev.local.contains(c))).cloned().collect();
         }
         // the same account: keep what it followed before (the list YouTube
         // returns may not hold every channel) as long as it's still subscribed
         Some(prev) => {
             for c in &prev.channels {
-                if !channels.contains(c) && crate::store::is_subscribed(c) {
+                if !channels.contains(c) && subscribed(c) {
                     channels.push(c.clone());
                 }
             }
+            local = prev.local.iter().filter(|c| channels.contains(c)).cloned().collect();
         }
-        None => {}
+        None => {
+            local = current.iter().filter(|c| subscribed(c)).cloned().collect();
+        }
     }
-    (remove, AccountSubscriptions { account: account.to_string(), channels })
+    (remove, AccountSubscriptions { account: account.to_string(), channels, local })
 }
 
 /// Copies the account's subscriptions into the local list. Returns how many
@@ -669,7 +754,7 @@ pub fn sync_subscriptions() -> Result<(usize, usize)> {
     let mut removed = 0;
     if let Some(key) = &key {
         let ids: Vec<String> = chans.iter().map(|c| c.id.clone()).collect();
-        let (remove, record) = plan_account_switch(load_account_subscriptions().as_ref(), key, &ids);
+        let (remove, record) = plan_account_switch(load_account_subscriptions().as_ref(), key, &ids, &|c| crate::store::is_subscribed(c));
         if crate::perf::on() {
             eprintln!("[subs] {} from the account, {} of the previous account's removed", ids.len(), remove.len());
         }
@@ -692,8 +777,9 @@ pub fn sync_subscriptions() -> Result<(usize, usize)> {
 /// Keeps the account's record in step with a subscribe/unsubscribe made in the app.
 fn note_account_subscription(channel_id: &str, on: bool) {
     let Some(key) = account_key() else { return };
-    let mut record = load_account_subscriptions().filter(|r| r.account == key).unwrap_or_else(|| AccountSubscriptions { account: key, channels: Vec::new() });
+    let mut record = load_account_subscriptions().filter(|r| r.account == key).unwrap_or_else(|| AccountSubscriptions { account: key, ..Default::default() });
     record.channels.retain(|c| c != channel_id);
+    record.local.retain(|c| c != channel_id);
     if on {
         record.channels.push(channel_id.to_string());
     }
@@ -849,9 +935,9 @@ pub(crate) fn account_playlist_contains(session: &Arc<()>, playlist_id: &str, vi
     }
 }
 
-/// Posts a message to a live stream's chat as the signed-in account.
-pub fn send_live_chat(channel_id: &str, video_id: &str, message: &str) -> Result<()> {
-    // protobuf { 1: { 5: { 1: channel, 2: video } }, 2: 1, 3: 4 }
+/// The send_message params for a live stream's chat, built by hand:
+/// protobuf { 1: { 5: { 1: channel, 2: video } }, 2: 1, 3: 4 }, base64 twice.
+fn built_chat_params(channel_id: &str, video_id: &str) -> String {
     fn field(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
         out.push(tag);
         let mut n = bytes.len();
@@ -872,17 +958,68 @@ pub fn send_live_chat(channel_id: &str, video_id: &str, message: &str) -> Result
     field(&mut buf, 0x0a, &inner);
     buf.extend_from_slice(&[0x10, 0x01, 0x18, 0x04]);
     let b64 = base64::engine::general_purpose::STANDARD;
-    let params = b64.encode(crate::api::http::urlencode(&b64.encode(&buf)));
-    let client_id = format!("st{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let r = tv_call(
-        "live_chat/send_message",
-        json!({ "params": params, "clientMessageId": client_id, "richMessage": { "textSegments": [{ "text": message }] } }),
-    )?;
-    if let Some(err) = crate::api::json::find(&r, "liveChatRestrictedParticipationRenderer").or_else(|| crate::api::json::find(&r, "errorMessage")) {
-        let t = crate::api::json::text(err.get("message").unwrap_or(err));
-        anyhow::bail!(if t.is_empty() { "YouTube did not accept the message".to_string() } else { t });
+    b64.encode(crate::api::http::urlencode(&b64.encode(&buf)))
+}
+
+/// The send params youtube.com itself gets for this account: in the watch page's
+/// chat, or else in the chat's first poll.
+fn web_chat_params(video_id: &str) -> Option<String> {
+    let find_params = |v: &Value| crate::api::json::find(v, "sendLiveChatMessageEndpoint").and_then(|e| e.get("params")).and_then(Value::as_str).map(str::to_string);
+    let next = crate::api::web::web_call("next", json!({ "videoId": video_id })).ok()?;
+    let chat = crate::api::json::find(&next, "liveChatRenderer")?;
+    if let Some(p) = find_params(chat) {
+        return Some(p);
     }
-    Ok(())
+    let token = chat.pointer("/continuations/0/reloadContinuationData/continuation").and_then(Value::as_str)?;
+    let poll = crate::api::web::web_call("live_chat/get_live_chat", json!({ "continuation": token })).ok()?;
+    find_params(&poll)
+}
+
+/// Posts a message to a live stream's chat as the signed-in account. The browser
+/// sign-in goes first, with the params youtube.com uses: YouTube answers the TV
+/// account's hand-built params with "Precondition check failed" on many streams (#481).
+pub fn send_live_chat(channel_id: &str, video_id: &str, message: &str) -> Result<()> {
+    let built = built_chat_params(channel_id, video_id);
+    let body = |params: &str| {
+        let client_id = format!("st{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        json!({ "params": params, "clientMessageId": client_id, "richMessage": { "textSegments": [{ "text": message }] } })
+    };
+    let mut attempts: Vec<(bool, String)> = Vec::new();
+    if crate::api::web::connected() {
+        if let Some(p) = web_chat_params(video_id) {
+            attempts.push((true, p));
+        }
+        attempts.push((true, built.clone()));
+    }
+    if signed_in() {
+        attempts.push((false, built));
+    }
+    anyhow::ensure!(!attempts.is_empty(), "Sign in to chat");
+    let mut last = None;
+    for (web, params) in attempts {
+        let r = if web { crate::api::web::web_call("live_chat/send_message", body(&params)) } else { tv_call("live_chat/send_message", body(&params)) };
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        if let Some(err) = crate::api::json::find(&r, "liveChatRestrictedParticipationRenderer").or_else(|| crate::api::json::find(&r, "errorMessage")) {
+            let t = crate::api::json::text(err.get("message").unwrap_or(err));
+            anyhow::bail!(if t.is_empty() { "YouTube did not accept the message".to_string() } else { t });
+        }
+        return Ok(());
+    }
+    let e = last.map(|e| format!("{e:#}")).unwrap_or_default();
+    if e.contains("FAILED_PRECONDITION") || e.contains("Precondition") || e.contains("HTTP 400") {
+        anyhow::bail!(if crate::api::web::connected() {
+            "YouTube didn't let this account chat here. The chat may be for members or subscribers only, or in slow mode."
+        } else {
+            "YouTube didn't let this account chat here. Connect your browser sign-in in Settings, then try again."
+        });
+    }
+    anyhow::bail!(if e.is_empty() { "YouTube did not accept the message".to_string() } else { e })
 }
 
 #[cfg(test)]
@@ -893,18 +1030,64 @@ mod account_switch_tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn none(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn another_account_takes_the_previous_accounts_channels_away() {
-        let prev = AccountSubscriptions { account: "@old".into(), channels: ids(&["UCa", "UCb", "UCshared"]) };
-        let (remove, record) = plan_account_switch(Some(&prev), "@new", &ids(&["UCshared", "UCc"]));
+        let prev = AccountSubscriptions { account: "@old".into(), channels: ids(&["UCa", "UCb", "UCshared"]), local: vec![] };
+        let (remove, record) = plan_account_switch(Some(&prev), "@new", &ids(&["UCshared", "UCc"]), &none);
         assert_eq!(remove, ids(&["UCa", "UCb"]));
-        assert_eq!(record, AccountSubscriptions { account: "@new".into(), channels: ids(&["UCshared", "UCc"]) });
+        assert_eq!(record, AccountSubscriptions { account: "@new".into(), channels: ids(&["UCshared", "UCc"]), local: vec![] });
     }
 
     #[test]
     fn first_sync_removes_nothing() {
-        let (remove, record) = plan_account_switch(None, "@me", &ids(&["UCa"]));
+        let (remove, record) = plan_account_switch(None, "@me", &ids(&["UCa"]), &none);
         assert!(remove.is_empty());
         assert_eq!(record.channels, ids(&["UCa"]));
+    }
+
+    #[test]
+    fn channels_followed_before_signing_in_survive_an_account_switch() {
+        // UClocal was followed signed out, then the account turned out to follow it too
+        let mine = |c: &str| c == "UClocal";
+        let (_, first) = plan_account_switch(None, "@old", &ids(&["UClocal", "UCa"]), &mine);
+        assert_eq!(first.local, ids(&["UClocal"]));
+        // the next sync of the same account keeps knowing it
+        let (_, again) = plan_account_switch(Some(&first), "@old", &ids(&["UClocal", "UCa"]), &|c| c == "UClocal" || c == "UCa");
+        assert_eq!(again.local, ids(&["UClocal"]));
+        // another account doesn't follow it: only the account's own channel goes
+        let (remove, next) = plan_account_switch(Some(&again), "@new", &ids(&["UCb"]), &|c| c == "UClocal" || c == "UCa");
+        assert_eq!(remove, ids(&["UCa"]));
+        assert!(next.local.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod saved_account_tests {
+    use super::{Account, Stored, same_account};
+
+    fn stored(token: &str, name: &str, handle: Option<&str>) -> Stored {
+        Stored {
+            refresh_token: token.into(),
+            account: Some(Account { name: name.into(), handle: handle.map(Into::into), avatar: None }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_same_channel_signed_in_again_is_one_account() {
+        assert!(same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", Some("@me"))));
+        assert!(same_account(&stored("a", "Me", None), &stored("b", "Me", None)));
+        assert!(same_account(&stored("a", "X", None), &stored("a", "Y", None)));
+    }
+
+    #[test]
+    fn brand_accounts_with_the_same_name_stay_apart() {
+        assert!(!same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", Some("@me2"))));
+        assert!(!same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", None)));
+        assert!(!same_account(&stored("a", "", None), &stored("b", "", None)));
     }
 }

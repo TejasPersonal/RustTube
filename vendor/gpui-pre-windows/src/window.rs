@@ -81,6 +81,9 @@ pub struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
     pub nc_button_pressed: Cell<Option<u32>>,
+    /// Stream Tube patch: set by `start_window_move` until the move loop ends, so the
+    /// release Windows swallows inside it still reaches GPUI as a mouse up.
+    pub window_move_pending: Cell<bool>,
 
     pub display: Cell<WindowsDisplay>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
@@ -186,6 +189,7 @@ impl WindowsWindowState {
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
+            window_move_pending: Cell::new(false),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
@@ -959,6 +963,24 @@ impl PlatformWindow for WindowsWindow {
 
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
+    }
+
+    // Stream Tube patch: move the window from a press on app content, like the
+    // Wayland and X11 backends. Posted so the move loop starts after GPUI has
+    // finished dispatching the event that asked for it.
+    fn start_window_move(&self) {
+        let hwnd = self.0.hwnd;
+        self.state.window_move_pending.set(true);
+        unsafe {
+            ReleaseCapture().log_err();
+            PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM((SC_MOVE | HTCAPTION) as usize),
+                LPARAM(0),
+            )
+            .log_err();
+        }
     }
 
     fn zoom(&self) {

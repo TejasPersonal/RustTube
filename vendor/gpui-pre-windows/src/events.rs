@@ -299,6 +299,25 @@ impl WindowsWindowInner {
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
+        // Stream Tube patch: the move loop `start_window_move` began consumed the
+        // button release. Report it so GPUI doesn't keep the press pending.
+        if self.state.window_move_pending.replace(false)
+            && let Some(mut func) = self.state.callbacks.input.take()
+        {
+            let mut cursor = POINT::default();
+            unsafe {
+                GetCursorPos(&mut cursor).log_err();
+                ScreenToClient(handle, &mut cursor).ok().log_err();
+            }
+            let scale_factor = self.state.scale_factor.get();
+            func(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: logical_point(cursor.x as f32, cursor.y as f32, scale_factor),
+                modifiers: current_modifiers(),
+                click_count: 1,
+            }));
+            self.state.callbacks.input.set(Some(func));
+        }
         None
     }
 
@@ -486,6 +505,8 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
+        // Stream Tube patch: a move that never started must not report a late release
+        self.state.window_move_pending.set(false);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);

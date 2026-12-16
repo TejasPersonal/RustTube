@@ -74,6 +74,7 @@ sealed class PrefItem(val title: String, val search: String) {
         val enabled: Boolean = true,
         val leading: Color? = null,
         val optionDescriptions: List<String>? = null,
+        val icon: ImageVector? = null,
         val onSelect: (Int) -> Unit,
     ) : PrefItem(title, "$title ${summary.orEmpty()} ${options.joinToString(" ")}")
 
@@ -182,7 +183,7 @@ private fun ChoiceRow(p: PrefItem.Choice) {
     val current = p.options.getOrNull(p.selected).orEmpty()
     BaseRow(
         p.title, p.summary ?: p.description, p.enabled, onClick = { open = true },
-        leading = { if (p.leading != null) Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { ColorDot(p.leading) } else PrefIcon(settingIcon(p.title)) },
+        leading = { if (p.leading != null) Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { ColorDot(p.leading) } else PrefIcon(p.icon ?: settingIcon(p.title)) },
         role = Role.DropdownList,
         trailing = {
             Box {

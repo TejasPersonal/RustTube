@@ -133,11 +133,7 @@ pub fn dearrow_branding(video_id: &str) -> Option<Branding> {
             })
             .and_then(|x| x.get("title").and_then(Value::as_str))
             .map(|t| t.replace('>', "").trim().to_string());
-        let thumbnail_time = e
-            .get("thumbnails")
-            .and_then(Value::as_array)
-            .and_then(|t| t.iter().find(|x| !x.get("original").and_then(Value::as_bool).unwrap_or(false)))
-            .and_then(|x| x.get("timestamp").and_then(Value::as_f64));
+        let thumbnail_time = dearrow_thumbnail_time(e);
         Some(Branding { title, thumbnail_time })
     });
     {
@@ -152,6 +148,36 @@ pub fn dearrow_branding(video_id: &str) -> Option<Branding> {
     res
 }
 
+/// The frame DeArrow shows for a video, as its extension picks it (#585): the best
+/// submission (locked first, then most votes), unless that is "keep the original";
+/// with no usable submission, DeArrow's random frame (`randomTime` × duration).
+/// `None` keeps YouTube's thumbnail. Times under a second are skipped: the
+/// thumbnail service answers those with no image.
+fn dearrow_thumbnail_time(e: &Value) -> Option<f64> {
+    let mut ranked: Vec<&Value> = e.get("thumbnails").and_then(Value::as_array).map(|t| t.iter().collect()).unwrap_or_default();
+    let locked = |x: &Value| x.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let votes = |x: &Value| x.get("votes").and_then(Value::as_i64).unwrap_or(0);
+    ranked.retain(|x| votes(x) >= 0 || locked(x));
+    ranked.sort_by_key(|x| (std::cmp::Reverse(locked(x)), std::cmp::Reverse(votes(x))));
+    if let Some(best) = ranked.first() {
+        if best.get("original").and_then(Value::as_bool).unwrap_or(false) {
+            return None;
+        }
+    }
+    let usable = |t: f64| t.is_finite() && t >= 1.0;
+    if let Some(t) = ranked
+        .iter()
+        .filter(|x| !x.get("original").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|x| x.get("timestamp").and_then(Value::as_f64))
+        .find(|t| usable(*t))
+    {
+        return Some(t);
+    }
+    let random = e.get("randomTime").and_then(Value::as_f64)?;
+    let duration = e.get("videoDuration").and_then(Value::as_f64)?;
+    Some(random * duration).filter(|t| usable(*t))
+}
+
 pub fn dearrow_thumbnail_url(video_id: &str, time: f64) -> String {
     format!("https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID={video_id}&time={time}")
 }
@@ -162,7 +188,11 @@ pub fn dearrow_thumbnail_url(video_id: &str, time: f64) -> String {
 pub struct Votes {
     pub likes: u64,
     pub dislikes: u64,
+    /// view count and average rating from Return YouTube Dislike; kept for UI
+    /// that shows them later.
+    #[allow(dead_code)]
     pub views: u64,
+    #[allow(dead_code)]
     pub rating: f64,
 }
 
@@ -356,5 +386,44 @@ pub fn compact_count(n: u64) -> String {
         0..=999 => n.to_string(),
         1_000..=999_999 => format!("{:.1}K", n as f64 / 1e3).replace(".0K", "K"),
         _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
+#[cfg(test)]
+mod dearrow_tests {
+    use super::dearrow_thumbnail_time;
+    use serde_json::json;
+
+    #[test]
+    fn the_locked_then_most_voted_frame_wins() {
+        let e = json!({ "thumbnails": [
+            { "timestamp": 12.0, "votes": 5, "locked": false, "original": false },
+            { "timestamp": 45.12, "votes": 1, "locked": true, "original": false },
+            { "timestamp": 3.0, "votes": 9, "locked": false, "original": false }
+        ] });
+        assert_eq!(dearrow_thumbnail_time(&e), Some(45.12));
+        let e = json!({ "thumbnails": [
+            { "timestamp": 12.0, "votes": 2, "original": false },
+            { "timestamp": 3.0, "votes": 9, "original": false }
+        ] });
+        assert_eq!(dearrow_thumbnail_time(&e), Some(3.0));
+    }
+
+    #[test]
+    fn a_winning_original_keeps_youtubes_thumbnail() {
+        let e = json!({ "thumbnails": [{ "original": true, "votes": 4, "locked": true }, { "timestamp": 30.0, "votes": 1 }] });
+        assert_eq!(dearrow_thumbnail_time(&e), None);
+    }
+
+    #[test]
+    fn null_and_too_early_timestamps_are_skipped() {
+        let e = json!({ "thumbnails": [{ "timestamp": null, "votes": 3 }, { "timestamp": 0, "votes": 2 }, { "timestamp": 20.5, "votes": 1 }] });
+        assert_eq!(dearrow_thumbnail_time(&e), Some(20.5));
+    }
+
+    #[test]
+    fn with_no_submission_the_random_frame_is_used_when_known() {
+        assert_eq!(dearrow_thumbnail_time(&json!({ "thumbnails": [], "randomTime": 0.25, "videoDuration": 200.0 })), Some(50.0));
+        assert_eq!(dearrow_thumbnail_time(&json!({ "thumbnails": [], "randomTime": 0.0034, "videoDuration": null })), None);
     }
 }

@@ -140,6 +140,18 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
             // only when visionOS fails. The view reaches the account either way.
             // Anonymous, it is one more fallback further down.
             let signed_in = crate::api::auth::signed_in();
+            // "Prefer AV1" cannot be honored by the Apple clients: their HLS
+            // manifests carry AVC/HEVC variants only. Signed out, Android VR
+            // returns adaptive formats, AV1 included, so ask it first. Signed in,
+            // keep the account path below: the TV client plays as the account.
+            // A non-AV1 answer is kept and reused later instead of asking twice.
+            let mut av1_probe: Option<Result<StreamInfo>> = None;
+            if !signed_in && crate::store::settings_snapshot().codec_pref == "av1" {
+                match android_vr(video_id) {
+                    Ok(info) if has_video_codec(&info, "av1") => return Ok(info),
+                    other => av1_probe = Some(other),
+                }
+            }
             let t = std::time::Instant::now();
             let vision = visionos(video_id);
             if crate::perf::on() {
@@ -169,10 +181,12 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
                 Ok(info) => return Ok(info),
                 Err(e) => anyhow!("{vision_err}\n{e}"),
             };
-            let vision_err = match android(video_id) {
-                Ok(info) => return Ok(info),
-                Err(e) => anyhow!("{vision_err}
-{e}"),
+            // the Android client often serves only the 360p muxed file: keep that
+            // as a last resort behind TV, yt-dlp and Android VR
+            let (android_low, vision_err) = match android(video_id) {
+                Ok(info) if !info.video.is_empty() || info.hls_url.is_some() => return Ok(info),
+                Ok(info) => (Some(info), vision_err),
+                Err(e) => (None, anyhow!("{vision_err}\n{e}")),
             };
             let vision_err = if signed_in {
                 vision_err
@@ -183,7 +197,7 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
                 }
             };
             let id = video_id.to_string();
-            let vr = std::thread::spawn(move || android_vr(&id));
+            let vr = std::thread::spawn(move || av1_probe.unwrap_or_else(|| android_vr(&id)));
             let yd = ytdlp_streams(video_id);
             let vr = vr.join().unwrap_or_else(|_| Err(anyhow!("innertube thread panicked")));
             match (yd, vr) {
@@ -202,6 +216,7 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
                 (Err(e1), Ok(_)) => Err(anyhow!("{vision_err}\nyt-dlp: {e1}")),
                 (Err(e1), Err(e2)) => Err(anyhow!("{vision_err}\nyt-dlp: {e1}\nInnertube: {e2}")),
             }
+            .or_else(|e| android_low.ok_or(e))
         }
     }
 }
@@ -395,7 +410,12 @@ fn hls_client(video_id: &str, c: HlsClient) -> Result<StreamInfo> {
     // adaptive URLs from this client need a PO token; only the HLS path is usable
     info.audio.clear();
     info.muxed.clear();
-    let (video, audio, hls_orig_lang) = hls_variants(video_id, &hls, !info.is_live).unwrap_or_default();
+    let (video, audio, hls_orig_lang) = match hls_variants(video_id, &hls, !info.is_live) {
+        Ok(v) => v,
+        // a manifest whose audio playlist is gone plays without sound: try another client
+        Err(e) if e.to_string().starts_with("HLS audio") => return Err(anyhow!("{label}: {e}")),
+        Err(_) => Default::default(),
+    };
     info.video = video;
     // audio renditions (dubbed tracks): only names, the proxy picks the playlist
     info.audio = audio;
@@ -495,6 +515,22 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
             })
             .map(|a| a.quality_label.clone())
     });
+    if vod {
+        // YouTube sometimes serves a manifest whose audio playlists answer 404; mpv
+        // then plays the picture silently
+        let media: Vec<&str> = text.lines().filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && l.contains("URI=\"")).collect();
+        let probe = media
+            .iter()
+            .find(|l| l.contains("acont=original") || l.contains("acont%3Doriginal"))
+            .or(media.first())
+            .and_then(|l| l.split("URI=\"").nth(1)?.split('"').next());
+        if let Some(uri) = probe {
+            if let Err(e) = http::get_text(uri) {
+                eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
+                return Err(anyhow!("HLS audio playlist unavailable"));
+            }
+        }
+    }
     if audio.len() < 2 {
         audio.clear();
     }
@@ -554,6 +590,10 @@ fn android_vr(video_id: &str) -> Result<StreamInfo> {
     }
     let mut info = parse_player(&r);
     info.source = "innertube";
+    if !info.video.is_empty() && info.audio.is_empty() && info.muxed.is_empty() && info.hls_url.is_none() {
+        eprintln!("[streams] Android VR: {video_id} has {} video formats but no audio", info.video.len());
+        return Err(anyhow!("Android VR: no audio formats"));
+    }
     Ok(info)
 }
 
@@ -621,6 +661,10 @@ fn tv(video_id: &str) -> Result<StreamInfo> {
     }
     if info.video.is_empty() && info.muxed.is_empty() && info.hls_url.is_none() {
         return Err(anyhow!("{label}: no playable formats"));
+    }
+    if !info.video.is_empty() && info.audio.is_empty() && info.muxed.is_empty() && info.hls_url.is_none() {
+        eprintln!("[streams] {label}: {video_id} has {} video formats but no audio", info.video.len());
+        return Err(anyhow!("{label}: no audio formats"));
     }
     Ok(info)
 }
@@ -725,6 +769,16 @@ fn unlock_stream_urls(r: &mut Value, player: &crate::api::jsc::Player) -> Result
                 if n_ok && sig_ok {
                     obj.insert("url".into(), json!(e.url.as_str()));
                 } else {
+                    eprintln!(
+                        "[streams] dropped itag {} ({}): unsolved {}",
+                        obj.get("itag").and_then(Value::as_u64).unwrap_or(0),
+                        if obj.get("mimeType").and_then(Value::as_str).is_some_and(|m| m.starts_with("audio")) { "audio" } else { "video" },
+                        match (n_ok, sig_ok) {
+                            (false, false) => "n and signature challenges",
+                            (false, true) => "n challenge",
+                            _ => "signature challenge",
+                        }
+                    );
                     obj.remove("url");
                 }
             }
@@ -1017,11 +1071,13 @@ fn parse_player(r: &Value) -> StreamInfo {
         if url.is_empty() {
             continue;
         }
+        let base = url.replace("&fmt=srv3", "");
         info.captions.push(CaptionTrack {
             lang: s(t, "/languageCode").unwrap_or_default(),
             name: t.get("name").map(text).unwrap_or_default(),
-            json3_url: Some(format!("{}&fmt=json3", url.replace("&fmt=srv3", ""))),
-            url: format!("{}&fmt=vtt", url.replace("&fmt=srv3", "")),
+            json3_url: Some(format!("{base}&fmt=json3")),
+            srv3_url: Some(format!("{base}&fmt=srv3")),
+            url: format!("{base}&fmt=vtt"),
             auto: t.get("kind").and_then(Value::as_str) == Some("asr"),
         });
     }
@@ -1306,7 +1362,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
     for (tracks, auto) in [(&v["subtitles"], false), (&v["automatic_captions"], true)] {
         if let Some(m) = tracks.as_object() {
             for (code, list) in m {
-                if let Some(vtt) = list.as_array().and_then(|a| a.iter().find(|x| s(x, "/ext").as_deref() == Some("vtt"))) {
+                let by_ext = |ext: &str| list.as_array()?.iter().find(|item| item["ext"] == ext);
+                if let Some(vtt) = by_ext("vtt") {
                     // Keep actual tracks, including multiple ASR languages. A timedtext
                     // URL with tlang requests an on-demand translation of another track.
                     let url = s(vtt, "/url").unwrap_or_default();
@@ -1320,7 +1377,8 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
                         lang: code.clone(),
                         name: s(vtt, "/name").unwrap_or(code.clone()),
                         url,
-                        json3_url: list.as_array().and_then(|items| items.iter().find(|item| item["ext"] == "json3")).and_then(|item| s(item, "/url")),
+                        json3_url: by_ext("json3").and_then(|item| s(item, "/url")),
+                        srv3_url: by_ext("srv3").and_then(|item| s(item, "/url")),
                         auto,
                     });
                 }
@@ -1369,6 +1427,24 @@ pub fn fmt_class(f: &StreamFormat) -> u32 {
 
 pub fn is_avc(codecs: &str) -> bool {
     codecs.to_ascii_lowercase().split(',').map(str::trim).any(|c| c.starts_with("avc1") || c.starts_with("avc3") || c == "h264")
+}
+
+/// Whether any video format (adaptive or muxed) uses the given codec family.
+fn has_video_codec(info: &StreamInfo, codec: &str) -> bool {
+    let check = |f: &StreamFormat| {
+        let c = f.codecs.to_ascii_lowercase();
+        match codec {
+            "av1" => c.starts_with("av01") || c == "av1",
+            "vp9" => c.starts_with("vp9") || c.starts_with("vp09"),
+            "h264" => is_avc(&c),
+            _ => false,
+        }
+    };
+    match codec {
+        // Muxed YouTube formats are AVC only; AV1 and VP9 arrive as adaptive streams.
+        "h264" => info.video.iter().chain(&info.muxed).any(check),
+        _ => info.video.iter().any(check),
+    }
 }
 
 /// Whether a codecs string (one codec or an HLS `CODECS` list) is HDR video:
@@ -1462,6 +1538,21 @@ pub fn playback_stream<'a>(
             .or_else(|| info.muxed.iter().min_by_key(|f| fmt_class(f)))
             .map(PlaybackStream::Muxed);
     }
+    if video.is_some() && audio.is_none() && !audio_only {
+        // a video-only URL plays silently: prefer a file with sound
+        let fallback = best_variant(&info.muxed)
+            .or_else(|| info.muxed.iter().min_by_key(|f| fmt_class(f)))
+            .map(PlaybackStream::Muxed)
+            .or_else(|| info.hls_url.as_deref().map(PlaybackStream::Hls));
+        eprintln!("[streams] {}: no audio format for {}; falling back to {}", info.source, info.id, match &fallback {
+            Some(PlaybackStream::Muxed(_)) => "a muxed format",
+            Some(PlaybackStream::Hls(_)) => "the HLS manifest",
+            _ => "video only (silent)",
+        });
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
     Some(PlaybackStream::Adaptive(video, audio))
 }
 
@@ -1529,8 +1620,39 @@ mod tests {
         // direct URLs must actually serve data (a TV URL with an unsolved challenge gets 403)
         if let Some(v) = v.filter(|v| !s.hls_only && v.url.starts_with("https://")) {
             let bytes = http::get_bytes(&format!("{}&range=0-1000000", v.url), &[]).unwrap();
-            println!("downloaded {} bytes of itag {}", bytes.len(), v.itag);
+            println!("downloaded {} bytes", bytes.len());
             assert!(bytes.len() > 500_000);
+        }
+    }
+
+    /// Per-client inventory and playback choice: VID=<id> cargo test repro_no_audio -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn repro_no_audio() {
+        let id = std::env::var("VID").unwrap_or_else(|_| "AHVYWlSPz7E".into());
+        crate::store::update_settings(|s| s.stream_backend = "auto".into());
+        let show = |n: &str, r: &Result<StreamInfo>| match r {
+            Ok(i) => println!("[{n}] src={} hls_only={} live={} video={} audio={} muxed={} hls={}", i.source, i.hls_only, i.is_live, i.video.len(), i.audio.len(), i.muxed.len(), i.hls_url.is_some()),
+            Err(e) => println!("[{n}] ERR {}", format!("{e:#}").replace('\n', " | ")),
+        };
+        show("visionos", &visionos(&id));
+        show("ios", &ios(&id));
+        show("android", &android(&id));
+        show("android_vr", &android_vr(&id));
+        show("tv", &tv(&id));
+        show("ytdlp", &ytdlp_streams(&id));
+        let r = get_streams(&id);
+        show("get_streams", &r);
+        if let Ok(i) = &r {
+            for q in [0, 1080, 720] {
+                let p = playback_stream(i, q, "vp9", None, false, false);
+                println!("q={q} -> {}", match p {
+                    Some(PlaybackStream::Hls(_)) => "Hls".to_string(),
+                    Some(PlaybackStream::Muxed(m)) => format!("Muxed itag {}", m.itag),
+                    Some(PlaybackStream::Adaptive(v, a)) => format!("Adaptive v={} a={}", v.is_some(), a.is_some()),
+                    None => "None".into(),
+                });
+            }
         }
     }
 
@@ -1554,6 +1676,50 @@ mod tests {
         for sdr in ["vp9", "vp09.00.40.08", "av01.0.08M.08", "avc1.640028", "avc1.4D401F,mp4a.40.2", ""] {
             assert!(!is_hdr_codecs(sdr), "{sdr}");
         }
+    }
+
+    #[test]
+    fn codec_families_cover_adaptive_video_and_muxed_h264() {
+        let mut info = StreamInfo::default();
+        info.video.push(StreamFormat { codecs: "av01.0.08M.08".into(), ..Default::default() });
+        assert!(has_video_codec(&info, "av1"));
+        assert!(!has_video_codec(&info, "vp9"));
+
+        info.video[0].codecs = "vp09.00.40.08".into();
+        assert!(has_video_codec(&info, "vp9"));
+        assert!(!has_video_codec(&info, "av1"));
+
+        info.video.clear();
+        info.muxed.push(StreamFormat { codecs: "avc1.640028".into(), ..Default::default() });
+        assert!(has_video_codec(&info, "h264"));
+        // YouTube does not serve AV1 or VP9 in muxed formats, so those are
+        // adaptive-only on purpose rather than scanning muxed entries.
+        info.muxed.push(StreamFormat { codecs: "av01.0.08M.08".into(), ..Default::default() });
+        assert!(!has_video_codec(&info, "av1"));
+        assert!(!has_video_codec(&info, "vp9"));
+    }
+
+    #[test]
+    fn av1_preference_picks_av1_over_vp9_at_the_same_quality() {
+        let mut info = StreamInfo::default();
+        info.video.push(StreamFormat {
+            codecs: "vp09.00.40.08".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 5_000_000,
+            ..Default::default()
+        });
+        info.video.push(StreamFormat {
+            codecs: "av01.0.08M.08".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 4_000_000,
+            ..Default::default()
+        });
+        let (video, _) = pick_formats(&info, 1080, "av1", None);
+        assert_eq!(video.unwrap().codecs, "av01.0.08M.08");
     }
 }
 

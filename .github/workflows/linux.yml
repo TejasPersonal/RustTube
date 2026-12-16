@@ -19,7 +19,7 @@ jobs:
     # the oldest supported Ubuntu keeps the binary compatible with older glibc
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: System libraries
         run: |
@@ -242,7 +242,7 @@ jobs:
           test -x /usr/bin/rusttube
           ls /usr/share/applications/rusttube.desktop
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
           path: |

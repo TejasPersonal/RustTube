@@ -1,10 +1,13 @@
 package com.streamtube.app.ui.screens.settings
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -15,6 +18,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -46,6 +53,8 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.PrivacyTip
@@ -81,12 +90,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.datastore.preferences.core.Preferences
 import com.streamtube.app.AppContainer
+import com.streamtube.app.R
 import com.streamtube.app.BuildConfig
 import com.streamtube.app.data.backup.FullBackup
 import com.streamtube.app.data.backup.SubscriptionFormats
@@ -106,6 +117,7 @@ import com.streamtube.app.ui.components.StateMessage
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import com.streamtube.app.util.Format
 import com.streamtube.app.util.speed
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -113,37 +125,34 @@ import kotlinx.coroutines.withContext
 
 data class SettingsCategory(val key: String, val title: String, val summary: String, val icon: ImageVector)
 
-val SETTINGS_CATEGORIES = listOf(
-    SettingsCategory("general", "General", "Theme, colors, layout, language and region", Icons.Outlined.Palette),
-    SettingsCategory("content", "Feed & content", "Hide Shorts, live, watched videos, channels and keywords", Icons.Outlined.Visibility),
-    SettingsCategory("player", "Player", "Quality, codec, speed, autoplay and background play", Icons.Outlined.PlayCircle),
-    SettingsCategory("gestures", "Gestures", "Double tap, hold for speed, swipe controls", Icons.Outlined.SwipeVertical),
-    SettingsCategory("captions", "Captions", "Default language, size and background", Icons.Outlined.ClosedCaption),
-    SettingsCategory("shorts", "Shorts", "Auto-advance and how Shorts open", com.streamtube.app.ui.icons.AppIcons.ShortsOutlined),
-    SettingsCategory("sponsorblock", "SponsorBlock", "Skip sponsors, intros, reminders and more", Icons.Outlined.Block),
-    SettingsCategory("ryd", "Return YouTube Dislike", "Show dislike counts", Icons.Outlined.ThumbDown),
-    SettingsCategory("dearrow", "DeArrow", "Better titles and thumbnails from the community", Icons.Outlined.Title),
-    SettingsCategory("downloads", "Downloads", "Quality, audio only, Wi-Fi only and folder", Icons.Outlined.Download),
-    SettingsCategory("privacy", "History & privacy", "Watch and search history", Icons.Outlined.PrivacyTip),
-    SettingsCategory("backup", "Import & export", "Subscriptions from YouTube, NewPipe, FreeTube; full backups", Icons.Outlined.FileUpload),
-    SettingsCategory("network", "Network", "IPv4 only and proxy", Icons.Outlined.Lan),
-    SettingsCategory("about", "About", "Version, libraries and reset", Icons.Outlined.Info),
+private fun settingsCategories(context: Context) = listOf(
+    SettingsCategory("general", context.getString(R.string.settings_category_general), context.getString(R.string.settings_category_general_summary), Icons.Outlined.Palette),
+    SettingsCategory("content", context.getString(R.string.settings_category_content), context.getString(R.string.settings_category_content_summary), Icons.Outlined.Visibility),
+    SettingsCategory("player", context.getString(R.string.settings_category_player), context.getString(R.string.settings_category_player_summary), Icons.Outlined.PlayCircle),
+    SettingsCategory("gestures", context.getString(R.string.settings_category_gestures), context.getString(R.string.settings_category_gestures_summary), Icons.Outlined.SwipeVertical),
+    SettingsCategory("captions", context.getString(R.string.settings_category_captions), context.getString(R.string.settings_category_captions_summary), Icons.Outlined.ClosedCaption),
+    SettingsCategory("shorts", context.getString(R.string.settings_category_shorts), context.getString(R.string.settings_category_shorts_summary), com.streamtube.app.ui.icons.AppIcons.ShortsOutlined),
+    SettingsCategory("sponsorblock", context.getString(R.string.settings_category_sponsorblock), context.getString(R.string.settings_category_sponsorblock_summary), Icons.Outlined.Block),
+    SettingsCategory("ryd", context.getString(R.string.settings_category_ryd), context.getString(R.string.settings_category_ryd_summary), Icons.Outlined.ThumbDown),
+    SettingsCategory("dearrow", context.getString(R.string.settings_category_dearrow), context.getString(R.string.settings_category_dearrow_summary), Icons.Outlined.Title),
+    SettingsCategory("downloads", context.getString(R.string.settings_category_downloads), context.getString(R.string.settings_category_downloads_summary), Icons.Outlined.Download),
+    SettingsCategory("privacy", context.getString(R.string.settings_category_privacy), context.getString(R.string.settings_category_privacy_summary), Icons.Outlined.PrivacyTip),
+    SettingsCategory("backup", context.getString(R.string.settings_category_backup), context.getString(R.string.settings_category_backup_summary), Icons.Outlined.FileUpload),
+    SettingsCategory("network", context.getString(R.string.settings_category_network), context.getString(R.string.settings_category_network_summary), Icons.Outlined.Lan),
+    SettingsCategory("about", context.getString(R.string.settings_category_about), context.getString(R.string.settings_category_about_summary), Icons.Outlined.Info),
 )
 
 private val QUALITIES = listOf(0 to "Auto", 2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p", 360 to "360p", 240 to "240p", 144 to "144p")
 private val DL_QUALITIES = listOf(2160 to "2160p (4K)", 1440 to "1440p", 1080 to "1080p", 720 to "720p", 480 to "480p", 360 to "360p")
 private val LANGUAGES = listOf(
-    "" to "Device language", "en" to "English", "es" to "Español", "fr" to "Français", "de" to "Deutsch", "it" to "Italiano",
+    "" to "", "en" to "English", "es" to "Español", "fr" to "Français", "de" to "Deutsch", "it" to "Italiano",
     "pt" to "Português", "ru" to "Русский", "uk" to "Українська", "pl" to "Polski", "nl" to "Nederlands", "tr" to "Türkçe",
     "ar" to "العربية", "hi" to "हिन्दी", "ja" to "日本語", "ko" to "한국어", "zh-CN" to "中文 (简体)", "zh-TW" to "中文 (繁體)",
     "id" to "Bahasa Indonesia", "vi" to "Tiếng Việt", "th" to "ไทย",
 )
-private val REGIONS = listOf(
-    "" to "Automatic", "US" to "United States", "GB" to "United Kingdom", "IN" to "India", "CA" to "Canada", "AU" to "Australia",
-    "DE" to "Germany", "FR" to "France", "ES" to "Spain", "IT" to "Italy", "NL" to "Netherlands", "PL" to "Poland", "SE" to "Sweden",
-    "BR" to "Brazil", "MX" to "Mexico", "AR" to "Argentina", "JP" to "Japan", "KR" to "South Korea", "TW" to "Taiwan",
-    "RU" to "Russia", "UA" to "Ukraine", "TR" to "Turkey", "ID" to "Indonesia", "PH" to "Philippines", "VN" to "Vietnam",
-    "TH" to "Thailand", "EG" to "Egypt", "SA" to "Saudi Arabia", "ZA" to "South Africa", "NG" to "Nigeria",
+private val REGION_CODES = listOf(
+    "", "US", "GB", "IN", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "PL", "SE", "BR", "MX",
+    "AR", "JP", "KR", "TW", "RU", "UA", "TR", "ID", "PH", "VN", "TH", "EG", "SA", "ZA", "NG",
 )
 
 /** What a settings page needs to change things. */
@@ -194,6 +203,8 @@ fun categoryItems(key: String, s: AppSettings, env: SettingsEnv): List<PrefItem>
 }
 
 private fun generalItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
+    val context = e.context
+    val appLocale = context.resources.configuration.locales[0]
     val themes = listOf("system" to "Follow system", "light" to "Light", "dark" to "Dark")
     val starts = listOf("home" to "Home", "shorts" to "Shorts", "subscriptions" to "Subscriptions", "library" to "You")
     val columns = listOf(0 to "Automatic", 1 to "1 column", 2 to "2 columns", 3 to "3 columns", 4 to "4 columns")
@@ -213,9 +224,37 @@ private fun generalItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Choice("Start page", starts.map { it.second }, idx(starts, s.startPage), description = "The tab Stream Tube opens on.") { e.set(K.startPage, starts[it].first) },
         PrefItem.Choice("Grid columns", columns.map { it.second }, idx(columns, s.gridColumns), description = "Automatic fits as many columns as the screen width allows.") { e.set(K.gridColumns, columns[it].first) },
         PrefItem.Toggle("Navigation bar labels", "Labels are shown under the icons", "Only icons are shown", s.showNavLabels) { e.set(K.showNavLabels, it) },
-        PrefItem.Group("Content language"),
-        PrefItem.Choice("YouTube language", LANGUAGES.map { it.second }, idx(LANGUAGES, s.contentLanguage), description = "Language of titles, dates and YouTube's text.") { e.set(K.contentLanguage, LANGUAGES[it].first) },
-        PrefItem.Choice("Region", REGIONS.map { it.second }, idx(REGIONS, s.region), description = "Changes trending, Explore and search results.") { e.set(K.region, REGIONS[it].first) },
+        PrefItem.Group(context.getString(R.string.settings_language_group)),
+        PrefItem.Action(
+            context.getString(R.string.settings_app_language),
+            context.getString(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) R.string.settings_app_language_picker else R.string.settings_app_language_system),
+            icon = Icons.Outlined.Translate,
+            enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val uri = Uri.fromParts("package", context.packageName, null)
+                try {
+                    context.startActivity(Intent(Settings.ACTION_APP_LOCALE_SETTINGS, uri))
+                } catch (_: ActivityNotFoundException) {
+                    e.actions.toast(context.getString(R.string.settings_app_language_unavailable))
+                }
+            }
+        },
+        PrefItem.Choice(
+            context.getString(R.string.settings_youtube_language),
+            LANGUAGES.map { (code, name) -> if (code.isEmpty()) context.getString(R.string.settings_device_language) else name },
+            idx(LANGUAGES, s.contentLanguage), description = context.getString(R.string.settings_youtube_language_summary),
+            icon = Icons.Outlined.Translate,
+        ) { e.set(K.contentLanguage, LANGUAGES[it].first) },
+        PrefItem.Choice(
+            context.getString(R.string.settings_region),
+            REGION_CODES.map { code ->
+                if (code.isEmpty()) context.getString(R.string.settings_automatic)
+                else Locale.Builder().setRegion(code).build().getDisplayCountry(appLocale)
+            },
+            REGION_CODES.indexOf(s.region).coerceAtLeast(0), description = context.getString(R.string.settings_region_summary),
+            icon = Icons.Outlined.Public,
+        ) { e.set(K.region, REGION_CODES[it]) },
     )
 }
 
@@ -246,12 +285,20 @@ private fun contentItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Group("Filters"),
         PrefItem.Custom("Blocked keywords", s.blockedKeywords.joinToString(" ")) { BlockedKeywords(s, e) },
         PrefItem.Custom("Blocked channels", "unblock") { BlockedChannels(e) },
+        PrefItem.Action(
+            "Videos marked Not interested",
+            if (s.notInterested.isEmpty()) "None" else "${s.notInterested.size} hidden from your feeds. Tap to show them again.",
+            Icons.Outlined.RestartAlt,
+        ) {
+            if (s.notInterested.isNotEmpty()) { e.set(K.notInterested, emptySet()); e.actions.toast("Those videos can show up in your feeds again") }
+        },
     )
 }
 
 private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
     val codecs = listOf("auto" to "Automatic", "av1" to "AV1", "vp9" to "VP9", "h264" to "H.264 (AVC)")
     val timeouts = listOf(2, 3, 4, 5, 8)
+    val miniPlayers = listOf("classic" to "Docked bar (Classic)", "youtube" to "Floating window (YouTube)")
     return listOf(
         PrefItem.Group("Quality"),
         PrefItem.Choice("Default quality on Wi-Fi", QUALITIES.map { it.second }, qualityIndex(QUALITIES, s.qualityWifi), description = "Maximum resolution to start videos at.") { e.set(K.qualityWifi, QUALITIES[it].first) },
@@ -274,6 +321,10 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Toggle("Background play", "Keeps playing with the screen off or in other apps", "Pauses when you leave the app", s.backgroundPlay) { e.set(K.backgroundPlay, it) },
         PrefItem.Toggle("Picture-in-picture", "Leaving the app during playback opens a small window", "Leaving the app doesn't open a window", s.autoPip) { e.set(K.autoPip, it) },
         PrefItem.Group("Player layout"),
+        PrefItem.Choice(
+            "Mini player style", miniPlayers.map { it.second }, idx(miniPlayers, s.miniPlayerStyle),
+            optionDescriptions = listOf("A full-width bar above the tabs, with title and buttons", "A small video you can drag, pinch to resize and tuck into the screen edge, like the YouTube app"),
+        ) { e.set(K.miniPlayerStyle, miniPlayers[it].first) },
         PrefItem.Toggle("Rotate to fullscreen", "Turning the phone sideways opens fullscreen", "Fullscreen opens only from its button", s.rotateToFullscreen) { e.set(K.rotateToFullscreen, it) },
         PrefItem.Choice("Hide controls after", timeouts.map { "$it seconds" }, timeouts.indexOf(s.controlsTimeoutSec).coerceAtLeast(1)) { e.set(K.controlsTimeoutSec, timeouts[it]) },
         PrefItem.Toggle("Show video title in player", "The title shows in the top corner of the player", "The player shows no title", s.showTitleInPlayer) { e.set(K.showTitleInPlayer, it) },
@@ -385,7 +436,7 @@ private fun downloadItems(s: AppSettings, e: SettingsEnv): List<PrefItem> = list
 
 private fun privacyItems(s: AppSettings, e: SettingsEnv): List<PrefItem> = listOf(
     PrefItem.Group("Watch history"),
-    PrefItem.Toggle("Save watch history", "Watched videos and resume positions are saved on this device", "Watch history is paused", s.saveWatchHistory) { e.set(K.saveWatchHistory, it) },
+    PrefItem.Toggle("Save watch history", "Kept on this device, and in your YouTube history when signed in with the TV code", "Watch history is paused", s.saveWatchHistory) { e.set(K.saveWatchHistory, it) },
     PrefItem.Action("Clear watch history", "Removes every watched video and resume position", Icons.Outlined.DeleteOutline, destructive = true, confirm = "All watch history will be deleted. This can't be undone.") {
         e.scope.launch { e.c.library.clearHistory(); e.actions.toast("Watch history cleared") }
     },
@@ -466,35 +517,59 @@ private fun AboutHeader() {
 @Composable
 private fun UpdateStatusRow(e: SettingsEnv) {
     val state by e.c.updater.state.collectAsState()
+    UpdateStatusRow(state, onCheck = { e.c.updater.checkForUpdate(manual = true) }, onUpdate = { e.c.updater.openDialog() })
+}
+
+@Composable
+internal fun UpdateStatusRow(state: com.streamtube.app.data.update.UpdateState, onCheck: () -> Unit, onUpdate: () -> Unit) {
+    val idleText = "Check GitHub Releases for a newer APK"
+    val currentText = "You have the latest version (${BuildConfig.VERSION_NAME})"
     val subtitle = when (val st = state) {
-        com.streamtube.app.data.update.UpdateState.Idle -> "Check GitHub Releases for a newer APK"
+        com.streamtube.app.data.update.UpdateState.Idle -> idleText
         com.streamtube.app.data.update.UpdateState.Checking -> "Checking…"
-        com.streamtube.app.data.update.UpdateState.UpToDate -> "You have the latest version (${BuildConfig.VERSION_NAME})"
+        com.streamtube.app.data.update.UpdateState.UpToDate -> currentText
         is com.streamtube.app.data.update.UpdateState.Available -> "Version ${st.release.version} is available"
         is com.streamtube.app.data.update.UpdateState.Downloading -> "Downloading… ${(st.progress * 100).toInt()}%"
         is com.streamtube.app.data.update.UpdateState.ReadyToInstall -> "Version ${st.release.version} ready to install"
         is com.streamtube.app.data.update.UpdateState.Error -> st.message
     }
+    val measurer = rememberTextMeasurer()
+    val labelStyle = MaterialTheme.typography.labelLarge
+    val padding = ButtonDefaults.TextButtonContentPadding
+    val slotWidth = with(LocalDensity.current) {
+        maxOf(measurer.measure("Check", labelStyle).size.width, measurer.measure("Update", labelStyle).size.width).toDp()
+    } + padding.calculateLeftPadding(androidx.compose.ui.unit.LayoutDirection.Ltr) + padding.calculateRightPadding(androidx.compose.ui.unit.LayoutDirection.Ltr)
+    val actionSlot = Modifier.width(maxOf(ButtonDefaults.MinWidth, slotWidth))
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text("Updates", style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val style = MaterialTheme.typography.bodyMedium
+                // Reserve only the lines the resting status needs at this width and font scale.
+                val lines = maxOf(
+                    measurer.measure(idleText, style, constraints = constraints).lineCount,
+                    measurer.measure(currentText, style, constraints = constraints).lineCount,
+                )
+                Text(subtitle, minLines = lines, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Spacer(Modifier.width(12.dp))
         when (val st = state) {
             is com.streamtube.app.data.update.UpdateState.Available,
             is com.streamtube.app.data.update.UpdateState.ReadyToInstall -> {
-                TextButton(onClick = { e.c.updater.openDialog() }) { Text("Update") }
+                TextButton(onClick = onUpdate, modifier = actionSlot) { Text("Update") }
             }
             com.streamtube.app.data.update.UpdateState.Checking,
             is com.streamtube.app.data.update.UpdateState.Downloading -> {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Box(actionSlot.height(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
             }
             else -> {
-                TextButton(onClick = { e.c.updater.checkForUpdate(manual = true) }) { Text("Check") }
+                TextButton(onClick = onCheck, modifier = actionSlot) { Text("Check") }
             }
         }
     }
@@ -670,9 +745,10 @@ fun SettingsScreen(category: String?) {
         export = { kind -> pendingExport = kind; exportLauncher.launch(kind.fileName) },
     )
 
-    val cat = SETTINGS_CATEGORIES.firstOrNull { it.key == category }
+    val categories = settingsCategories(context)
+    val cat = categories.firstOrNull { it.key == category }
     Column(Modifier.fillMaxSize()) {
-        if (cat == null) RootSettings(s, env) else {
+        if (cat == null) RootSettings(s, env, categories) else {
             BackTopBar(cat.title)
             Box(Modifier.fillMaxSize()) {
                 PrefList(categoryItems(cat.key, s, env), Modifier.fillMaxSize())
@@ -695,9 +771,9 @@ private fun BusyBanner(text: String, modifier: Modifier) {
 }
 
 @Composable
-private fun RootSettings(s: AppSettings, env: SettingsEnv) {
+private fun RootSettings(s: AppSettings, env: SettingsEnv, categories: List<SettingsCategory>) {
     var query by rememberSaveable { mutableStateOf("") }
-    BackTopBar("Settings")
+    BackTopBar(stringResource(R.string.settings_title))
     Row(
         Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp))
             .background(StreamTubeTheme.extra.chip).padding(horizontal = 16.dp, vertical = 12.dp),
@@ -706,21 +782,19 @@ private fun RootSettings(s: AppSettings, env: SettingsEnv) {
         Icon(Icons.Outlined.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(12.dp))
         Box(Modifier.weight(1f)) {
-            if (query.isEmpty()) Text("Search settings", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+            if (query.isEmpty()) Text(stringResource(R.string.settings_search), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
             BasicTextField(
                 query, { query = it }, singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary), modifier = Modifier.fillMaxWidth(),
             )
         }
-        if (query.isNotEmpty()) IconButton(onClick = { query = "" }, modifier = Modifier.size(24.dp)) { Icon(Icons.Outlined.Close, "Clear") }
+        if (query.isNotEmpty()) IconButton(onClick = { query = "" }, modifier = Modifier.size(24.dp)) { Icon(Icons.Outlined.Close, stringResource(R.string.settings_clear)) }
     }
-    // Build every category so search can find any setting and change it in place.
-    val all = SETTINGS_CATEGORIES.map { it to categoryItems(it.key, s, env) }
     AnimatedContent(query.isBlank(), transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "settingsSearch") { browsing ->
         if (browsing) LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             item(key = "account") { AccountEntry(env) }
-            items(SETTINGS_CATEGORIES, key = { it.key }) { cat ->
+            items(categories, key = { it.key }) { cat ->
                 BaseRow(cat.title, cat.summary, onClick = { env.actions.openSettings(cat.key) }, leading = {
                     Box(Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
                         Icon(cat.icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
@@ -729,10 +803,13 @@ private fun RootSettings(s: AppSettings, env: SettingsEnv) {
             }
         } else {
             val words = query.trim().lowercase().split(' ').filter { it.isNotBlank() }
-            val results = all.flatMap { (cat, items) ->
+            val index = remember(categories, s, env) {
+                categories.map { it to categoryItems(it.key, s, env) }
+            }
+            val results = index.flatMap { (cat, items) ->
                 items.filter { it !is PrefItem.Group && words.all { w -> it.search.lowercase().contains(w) || cat.title.lowercase().contains(w) } }.map { cat to it }
             }
-            if (results.isEmpty()) StateMessage(Icons.Outlined.Tune, "No settings match your search")
+            if (results.isEmpty()) StateMessage(Icons.Outlined.Tune, stringResource(R.string.settings_empty))
             else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
                 var last: SettingsCategory? = null
                 results.forEachIndexed { i, (cat, item) ->
@@ -755,8 +832,8 @@ private fun RootSettings(s: AppSettings, env: SettingsEnv) {
 private fun AccountEntry(env: SettingsEnv) {
     val account by env.c.account.account.collectAsState(null)
     BaseRow(
-        account?.name ?: "Sign in",
-        account?.let { listOfNotNull(it.handle, "Google account, sync and sign-out").joinToString(" · ") } ?: "Like, subscribe and comment with your YouTube account",
+        account?.name ?: stringResource(R.string.settings_sign_in),
+        account?.let { listOfNotNull(it.handle, stringResource(R.string.settings_account_signed_in)).joinToString(" · ") } ?: stringResource(R.string.settings_account_signed_out),
         onClick = { env.actions.openAccount() },
         leading = {
             if (account?.avatar != null) com.streamtube.app.ui.components.Avatar(account?.avatar, 40.dp)

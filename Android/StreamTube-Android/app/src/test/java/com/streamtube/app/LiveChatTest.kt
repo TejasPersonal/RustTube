@@ -24,7 +24,7 @@ class LiveChatTest {
               "continuations":[{"timedContinuationData":{"continuation":"next1","timeoutMs":3000}}],
               "actions":[
                 {"addChatItemAction":{"item":{"liveChatTextMessageRenderer":{"id":"a","authorName":{"simpleText":"Mod"},
-                  "message":{"runs":[{"text":"hi "},{"emoji":{"emojiId":"😀"}},{"emoji":{"isCustomEmoji":true,"shortcuts":[":yt:"]}}]},
+                  "message":{"runs":[{"text":"hi "},{"emoji":{"emojiId":"😀"}},{"emoji":{"isCustomEmoji":true,"shortcuts":[":yt:"],"image":{"thumbnails":[{"url":"https://yt3.ggpht.com/yt=w24-h24"}]}}}]},
                   "authorBadges":[{"liveChatAuthorBadgeRenderer":{"icon":{"iconType":"MODERATOR"}}}]}}}},
                 {"addChatItemAction":{"item":{"liveChatPaidMessageRenderer":{"id":"b","authorName":{"simpleText":"Fan"},
                   "purchaseAmountText":{"simpleText":"₹100.00"},"message":{"runs":[{"text":"great stream"}]}}}}},
@@ -35,9 +35,25 @@ class LiveChatTest {
         assertEquals(2, b.messages.size)
         assertEquals("hi 😀:yt:", b.messages[0].text)
         assertEquals(ChatRole.Moderator, b.messages[0].role)
+        assertEquals(mapOf(":yt:" to "https://yt3.ggpht.com/yt=w24-h24"), b.messages[0].emojis)
         assertEquals("₹100.00", b.messages[1].paid)
         assertEquals("next1", b.next)
         assertEquals(3000L, b.timeoutMs)
+    }
+
+    @Test fun tokensCarryTheSendParamsAndTheStreamsChannel() {
+        val r = InnerTube.parse(
+            """{"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[
+              {"videoSecondaryInfoRenderer":{"owner":{"videoOwnerRenderer":{"navigationEndpoint":{"browseEndpoint":{"browseId":"UCabc"}}}}}}]}}},
+              "conversationBar":{"liveChatRenderer":{
+                "continuations":[{"reloadContinuationData":{"continuation":"0ofMyAN0ggEMCAQYAA"}}],
+                "actionPanel":{"liveChatMessageInputRenderer":{"sendButton":{"buttonRenderer":{"serviceEndpoint":{"sendLiveChatMessageEndpoint":{"params":"P1"}}}}}}}}}}"""
+        )
+        val t = LiveChat.tokensFrom(r)!!
+        assertEquals("P1", t.sendParams)
+        assertEquals("UCabc", t.channelId)
+        // a handle-only owner has no channel id to send with
+        assertNull(LiveChat.channelIdFrom(InnerTube.parse("""{"videoOwnerRenderer":{"navigationEndpoint":{"browseEndpoint":{"browseId":"@x"}}}}""")))
     }
 
     @Test fun sendParamsMatchTheDesktopApp() {

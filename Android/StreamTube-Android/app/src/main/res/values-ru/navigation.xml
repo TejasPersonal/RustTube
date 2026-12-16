@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="nav_home">Главная</string>
+    <string name="nav_shorts">Shorts</string>
+    <string name="nav_subs">Подписки</string>
+    <string name="nav_you">Вы</string>
+    <string name="action_search">Поиск</string>
+    <string name="action_settings">Настройки</string>
+    <string name="action_back">Назад</string>
+    <string name="home_all">Все</string>
+    <string name="home_recent">Недавние загрузки</string>
+    <string name="home_gaming">Игры</string>
+    <string name="home_music">Музыка</string>
+    <string name="home_movies">Фильмы и трейлеры</string>
+    <string name="home_podcasts">Подкасты</string>
+    <string name="home_live">Прямой эфир</string>
+    <string name="home_no_recent">Нет новых видео</string>
+    <string name="home_empty">Здесь пока ничего нет</string>
+    <string name="home_subscribe">Подпишитесь на каналы, и здесь появятся их новые видео за последние две недели.</string>
+    <string name="home_refresh">Потяните вниз, чтобы обновить.</string>
+</resources>

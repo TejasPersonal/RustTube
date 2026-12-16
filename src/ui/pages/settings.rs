@@ -50,6 +50,8 @@ pub struct SettingsPage {
     /// right before the button's own click would reopen it)
     open_dd: Option<&'static str>,
     dd_closed_at: std::time::Instant,
+    cap_drag: Option<u32>,
+    cap_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     search: Entity<InputState>,
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
@@ -129,6 +131,8 @@ impl SettingsPage {
             tools_gen: crate::downloads::tools_generation(),
             open_dd: None,
             dd_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            cap_drag: None,
+            cap_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             search,
             sb_stats: None,
             sb_serial: 0,
@@ -212,10 +216,10 @@ thread_local! {
     static QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, CAPTION_SIZES};
+use crate::player::controller::{CAPTION_ALIGNS, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, caption_size_at, caption_size_frac, caption_size_percent};
 
 /// How captions will look with the current settings, over a stand-in for video.
-fn caption_preview(s: &Settings) -> AnyElement {
+fn caption_preview(s: &Settings, size: u32) -> AnyElement {
     let rgba = |rgb: u32, pct: u32| {
         let mut c: Hsla = rgb_to(rgb);
         c.a = pct.min(100) as f32 / 100.0;
@@ -226,7 +230,7 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .py_0p5()
         .font_family(crate::player::controller::caption_font(&s.caption_font))
         // the player's caption size is for a 720p frame; this box is about a third of that
-        .text_size(px(s.caption_size as f32 * 0.45))
+        .text_size(px(size as f32 * 0.45))
         .text_color(rgba(s.caption_color, s.caption_opacity))
         .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)))
         .child(t("Captions look like this"));
@@ -235,7 +239,12 @@ fn caption_preview(s: &Settings) -> AnyElement {
         .h(px(90.))
         .flex()
         .items_end()
-        .justify_center()
+        .map(|d| match s.caption_align.as_str() {
+            "left" => d.justify_start(),
+            "right" => d.justify_end(),
+            _ => d.justify_center(),
+        })
+        .px_3()
         .pb_3()
         .rounded_lg()
         .bg(gpui_kit::linear_gradient(
@@ -426,6 +435,77 @@ impl SettingsPage {
         self.select(id, label, 200., items, set, cx)
     }
 
+    fn caption_size_slider(&self, size: u32, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let frac = caption_size_frac(size);
+        let bounds = self.cap_bounds.clone();
+        let at = |this: &Self, x: Pixels| {
+            let b = this.cap_bounds.get();
+            let w: f32 = b.size.width.into();
+            let dx: f32 = (x - b.origin.x).into();
+            caption_size_at(if w > 0.0 { dx / w } else { 0.0 })
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .child(div().text_xs().text_color(p.text2).child("A"))
+            .child(
+                div()
+                    .id("capsize")
+                    .relative()
+                    .w(px(200.))
+                    .py_3()
+                    .cursor_pointer()
+                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
+                            .child(div().absolute().top(px(-5.)).left(relative(frac)).ml(px(-7.)).size(px(14.)).rounded_full().bg(p.accent)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.cap_drag = Some(at(this, ev.position.x));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                        if this.cap_drag.is_none() {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.finish_caption_drag(window, cx);
+                            return;
+                        }
+                        let size = at(this, ev.position.x);
+                        if this.cap_drag != Some(size) {
+                            this.cap_drag = Some(size);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_caption_drag(window, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_caption_drag(window, cx))),
+            )
+            .child(div().text_xl().text_color(p.text2).child("A"))
+            .child(div().flex_none().w_12().text_right().text_sm().text_color(p.text2).child(format!("{}%", caption_size_percent(size))))
+            .into_any_element()
+    }
+
+    fn finish_caption_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(size) = self.cap_drag.take() {
+            store::update_settings(|s| s.caption_size = size);
+            after_change("capsize", window, cx);
+            cx.notify();
+        }
+    }
+
     fn app_language(&self, current: AppLanguage, cx: &mut Context<Self>) -> AnyElement {
         let mut label = String::new();
         let items = AppLanguage::OPTIONS.iter().map(|&(language, name)| {
@@ -437,6 +517,7 @@ impl SettingsPage {
                 AppLanguage::Azerbaijani => "POMI (MrPOMIDOR4EK)",
                 AppLanguage::Russian => "Kushida",
                 AppLanguage::Vietnamese => "byocao",
+                AppLanguage::PortugueseBrazil => "reginaldosevero",
                 _ => "",
             };
             (name.to_string(), credit.to_string(), selected, language)
@@ -572,6 +653,12 @@ impl SettingsPage {
                 switch("independent-tab-playback", s.independent_tab_playback, |s, v| s.independent_tab_playback = v, cx),
                 cx,
             ))
+            .child(row(
+                "Minimize to miniplayer / Picture-in-Picture when closing a video",
+                "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.",
+                switch("miniplayer-on-leave", s.miniplayer_on_leave, |s, v| s.miniplayer_on_leave = v, cx),
+                cx,
+            ))
             .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
             .child(row("Jump ahead", "Button to skip to the most replayed part", switch("jump", s.jump_ahead, |s, v| s.jump_ahead = v, cx), cx))
             .child(row("Enhanced bitrate", "Picks the highest-bitrate stream YouTube offers for the chosen quality", switch("ebr", s.enhanced_bitrate, |s, v| s.enhanced_bitrate = v, cx), cx))
@@ -620,6 +707,7 @@ impl SettingsPage {
             })
             .child(row("Remember last quality", "Use the quality you picked last as the default", switch("rq", s.remember_quality, |s, v| s.remember_quality = v, cx), cx))
             .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
+            .child(row("Scroll over video to change volume", "", switch("video-wheel-volume", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx), cx))
             .child(row("Exit fullscreen when a video ends", "", switch("efe", s.exit_fullscreen_at_end, |s, v| s.exit_fullscreen_at_end = v, cx), cx))
             .child(row(
                 "Controls shade",
@@ -636,10 +724,16 @@ impl SettingsPage {
         let account_ctl = if incognito {
             pill("acct-incognito-off", Some("incognito"), "Turn off Incognito", cx)
                 .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx))
+                .into_any_element()
         } else if account.is_some() {
-            pill("acct-out", Some("log-out"), "Sign out", cx).on_click(|_, _, cx| crate::ui::app::sign_out(cx))
+            div()
+                .flex()
+                .gap_2()
+                .child(pill("acct-add", Some("user-plus"), "Add account", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx)))
+                .child(pill("acct-out", Some("log-out"), "Sign out", cx).on_click(|_, _, cx| crate::ui::app::sign_out(cx)))
+                .into_any_element()
         } else {
-            pill("acct-in", Some("circle-user"), "Sign in", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx))
+            pill("acct-in", Some("circle-user"), "Sign in", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx)).into_any_element()
         };
         let account_desc = if incognito {
             match account {
@@ -649,6 +743,14 @@ impl SettingsPage {
         } else {
             account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into())
         };
+        // 50–150% in 5% steps (21 values), shared with Ctrl + + / - / 0
+        let scale_options: Vec<(f32, String)> = (0..=20)
+            .map(|i| {
+                let percent = 50 + i * 5;
+                (percent as f32 / 100.0, format!("{percent}%"))
+            })
+            .collect();
+        let scale_refs: Vec<(f32, &str)> = scale_options.iter().map(|(v, l)| (*v, l.as_str())).collect();
         card(cx)
             .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
             .child({
@@ -664,6 +766,10 @@ impl SettingsPage {
                     )
                 } else {
                     match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
+                        Some(name) if crate::api::web::expired() => (
+                            tf!("{0}: YouTube no longer accepts this browser session, so videos you watch here don't reach your YouTube history. Connect it again", name),
+                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                        ),
                         Some(name) => (
                             tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
                             pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
@@ -718,11 +824,23 @@ impl SettingsPage {
                 },
                 cx,
             ))
-            .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
+            .child(row("Interface size", "", self.choice("scale", &scale_refs, s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
             .child(row(
                 "Always show scrollbars",
                 "Otherwise they appear when the pointer is over a page. Drag one, or click its track, to scroll",
                 switch("sbar", s.always_scrollbars, |s, v| s.always_scrollbars = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Smooth scrolling",
+                "Glide the page after each mouse-wheel notch or scroll key. Turn off if the motion is uncomfortable",
+                switch("smooth-scroll", s.smooth_scrolling, set_smooth_scrolling, cx),
+                cx,
+            ))
+            .child(row(
+                "Middle-click autoscroll",
+                "Hold the middle button and move the pointer to scroll, then release to stop. You can also middle-click to start and click again to stop.",
+                switch("middle-click-scroll", s.middle_click_scroll, |s, v| s.middle_click_scroll = v, cx),
                 cx,
             ))
             .child(row(
@@ -754,6 +872,7 @@ impl SettingsPage {
 
     fn player(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
+        let caption_size = self.cap_drag.unwrap_or(s.caption_size);
         card(cx)
             .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
             .child(row(
@@ -768,11 +887,17 @@ impl SettingsPage {
                 switch("pip-always-on-top", s.pip_always_on_top, |s, v| s.pip_always_on_top = v, cx),
                 cx,
             ))
+            .child(row(
+                "Automatic picture-in-picture",
+                "Open picture-in-picture when you minimize the window while a video plays, and close it when you bring the window back",
+                switch("auto-pip", s.auto_pip, |s, v| s.auto_pip = v, cx),
+                cx,
+            ))
             .child(row("Show video title in player", "Display the title in the upper-left corner of the player", switch("spt", s.show_player_title, |s, v| s.show_player_title = v, cx), cx))
             .child(row(
                 "Default quality",
-                "Maximum resolution to start videos at",
-                self.choice("q", &[(2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
+                "Maximum resolution to start videos at. Above 4K, videos are scaled down to 4K",
+                self.choice("q", &[(4320u32, "8K"), (2160, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
                 cx,
             ))
             .child(row(
@@ -802,9 +927,21 @@ impl SettingsPage {
                 cx,
             ))
             .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
+            .child(row(
+                "Full-resolution rendering",
+                "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU",
+                switch("fullres", s.full_resolution, |s, v| s.full_resolution = v, cx),
+                cx,
+            ))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
-            .child(row("Caption size", "", self.choice("capsize", CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v, cx), cx))
+            .child(row("Caption size", "", self.caption_size_slider(caption_size, cx), cx))
+            .child(row(
+                "Caption alignment",
+                "",
+                self.choice("capalign", &CAPTION_ALIGNS.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(), s.caption_align.clone(), |s, v| s.caption_align = v, cx),
+                cx,
+            ))
             .child(row(
                 "Caption font",
                 "",
@@ -832,7 +969,7 @@ impl SettingsPage {
                     cx,
                 ))
             })
-            .child(row("Preview", "", caption_preview(&s), cx))
+            .child(row("Preview", "", caption_preview(&s, caption_size), cx))
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))
             .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
             .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))
@@ -1069,6 +1206,7 @@ impl SettingsPage {
             .gap_6()
             .child(
                 card(cx)
+                    .child(row("Hide Home feed", "Keep recommendations off Home until you select a category", switch("hhf", s.hide_home_feed, |s, v| s.hide_home_feed = v, cx), cx))
                     .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
@@ -1126,6 +1264,12 @@ impl SettingsPage {
                     .child(row("Hidden videos", "", div(), cx))
                     .child(div().py_2().child(if s.hidden_videos.is_empty() { div().text_xs().text_color(p.text2).child(t("None")).into_any_element() } else { hidden.into_any_element() })),
             )
+            .child(card(cx).child(row(
+                "Show hide button on video cards",
+                "A × in the top-right corner hides a video, with a moment to undo it",
+                switch("hbc", s.hide_button_on_cards, |s, v| s.hide_button_on_cards = v, cx),
+                cx,
+            )))
     }
 
     fn subscriptions(&self, cx: &mut Context<Self>) -> Div {
@@ -1232,7 +1376,7 @@ impl SettingsPage {
             .child(row(
                 "Default format",
                 "",
-                self.choice("df", &crate::downloads::FORMATS.iter().map(|(k, l)| (k.to_string(), *l)).collect::<Vec<_>>(), s.download_format.clone(), |s, v| s.download_format = v, cx),
+                self.choice("df", &crate::downloads::FORMATS.iter().map(|&(k, l, _)| (k.to_string(), l)).collect::<Vec<_>>(), s.download_format.clone(), |s, v| s.download_format = v, cx),
                 cx,
             ))
             .child(row(
@@ -1538,6 +1682,15 @@ mod tests {
     fn settings_search_accepts_dotted_and_dotless_i() {
         assert_eq!(settings_search_text("İzleme"), "izleme");
         assert_eq!(settings_search_text("AYARI"), settings_search_text("ayarı"));
+    }
+}
+
+/// Turns smooth scrolling on or off. A glide still in flight would keep moving
+/// the page after the setting is off, so stop it right here.
+fn set_smooth_scrolling(s: &mut Settings, on: bool) {
+    s.smooth_scrolling = on;
+    if !on {
+        crate::ui::widgets::stop_glides();
     }
 }
 

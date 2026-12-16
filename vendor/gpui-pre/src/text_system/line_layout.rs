@@ -292,6 +292,88 @@ impl LineLayout {
     }
 }
 
+// Stream Tube patch: right-to-left lines wrap in logical order, then each line is shaped on its own.
+impl LineLayout {
+    fn is_right_to_left(&self) -> bool {
+        self.runs.iter().any(|run| {
+            run.glyphs
+                .windows(2)
+                .any(|pair| pair[1].index < pair[0].index)
+        })
+    }
+
+    fn logical_clusters(&self) -> Vec<(usize, Pixels)> {
+        let glyphs: Vec<&ShapedGlyph> =
+            self.runs.iter().flat_map(|run| run.glyphs.iter()).collect();
+        let mut clusters: Vec<(usize, Pixels)> = glyphs
+            .iter()
+            .enumerate()
+            .map(|(ix, glyph)| {
+                let end = glyphs
+                    .get(ix + 1)
+                    .map_or(self.width, |next| next.position.x);
+                let advance = end - glyph.position.x;
+                (glyph.index, if advance < px(0.) { px(0.) } else { advance })
+            })
+            .collect();
+        clusters.sort_by_key(|(index, _)| *index);
+        clusters.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                earlier.1 += later.1;
+            }
+            same
+        });
+        clusters
+    }
+}
+
+fn logical_lines(
+    text: &str,
+    clusters: &[(usize, Pixels)],
+    wrap_width: Pixels,
+    max_lines: Option<usize>,
+) -> Vec<Range<usize>> {
+    let breaks: Vec<usize> = LineWrapper::break_indices(text).collect();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut width = px(0.);
+    let mut candidate: Option<(usize, Pixels)> = None;
+    for &(index, advance) in clusters {
+        if index > start && breaks.binary_search(&index).is_ok() {
+            candidate = Some((index, width));
+        }
+        let last_line = max_lines.is_some_and(|max| lines.len() + 1 >= max);
+        if width + advance > wrap_width && width > px(0.) && !last_line {
+            let (end, end_width) = candidate.take().unwrap_or((index, width));
+            lines.push(start..end);
+            start = end;
+            width = width - end_width;
+        }
+        width = width + advance;
+    }
+    lines.push(start..text.len());
+    lines
+}
+
+fn font_runs_in(runs: &[FontRun], range: &Range<usize>) -> Vec<FontRun> {
+    let mut result = Vec::new();
+    let mut run_start = 0;
+    for run in runs {
+        let run_end = run_start + run.len;
+        let from = run_start.max(range.start);
+        let to = run_end.min(range.end);
+        if from < to {
+            result.push(FontRun {
+                len: to - from,
+                font_id: run.font_id,
+            });
+        }
+        run_start = run_end;
+    }
+    result
+}
+
 /// A line of text that has been wrapped to fit a given width
 #[derive(Default, Debug)]
 pub struct WrappedLineLayout {
@@ -633,17 +715,28 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
-                    text.as_ref(),
-                    wrap_width,
-                    max_lines,
-                    &mut self.wrap_scratch.borrow_mut(),
-                )
-            } else {
-                SmallVec::new()
-            };
+            let mut unwrapped_layout =
+                self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let mut wrap_boundaries: SmallVec<[WrapBoundary; 1]> = SmallVec::new();
+            if let Some(wrap_width) = wrap_width {
+                if unwrapped_layout.width > wrap_width && unwrapped_layout.is_right_to_left() {
+                    (unwrapped_layout, wrap_boundaries) = self.layout_right_to_left_lines(
+                        text.as_ref(),
+                        font_size,
+                        runs,
+                        wrap_width,
+                        max_lines,
+                        &unwrapped_layout,
+                    );
+                } else {
+                    wrap_boundaries = unwrapped_layout.compute_wrap_boundaries(
+                        text.as_ref(),
+                        wrap_width,
+                        max_lines,
+                        &mut self.wrap_scratch.borrow_mut(),
+                    );
+                }
+            }
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
@@ -666,6 +759,51 @@ impl LineLayoutCache {
 
             layout
         }
+    }
+
+    fn layout_right_to_left_lines(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+        unwrapped: &LineLayout,
+    ) -> (Arc<LineLayout>, SmallVec<[WrapBoundary; 1]>) {
+        let lines = logical_lines(text, &unwrapped.logical_clusters(), wrap_width, max_lines);
+        let mut combined = LineLayout {
+            font_size,
+            width: px(0.),
+            ascent: unwrapped.ascent,
+            descent: unwrapped.descent,
+            runs: Vec::new(),
+            len: unwrapped.len,
+        };
+        let mut boundaries = SmallVec::new();
+        for (line_ix, range) in lines.iter().enumerate() {
+            let line = self.layout_line(
+                text[range.clone()].to_string(),
+                font_size,
+                &font_runs_in(runs, range),
+                None,
+            );
+            if line_ix > 0 {
+                boundaries.push(WrapBoundary {
+                    run_ix: combined.runs.len(),
+                    glyph_ix: 0,
+                });
+            }
+            for run in &line.runs {
+                let mut run = run.clone();
+                for glyph in &mut run.glyphs {
+                    glyph.position.x += combined.width;
+                    glyph.index += range.start;
+                }
+                combined.runs.push(run);
+            }
+            combined.width += line.width;
+        }
+        (Arc::new(combined), boundaries)
     }
 
     pub fn layout_line<Text>(
@@ -858,6 +996,24 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_to_left_lines_wrap_in_logical_order() {
+        let text = "aa bb cc dd";
+        let clusters: Vec<(usize, Pixels)> = text
+            .char_indices()
+            .map(|(index, _)| (index, px(10.)))
+            .collect();
+        assert_eq!(
+            logical_lines(text, &clusters, px(60.), None),
+            vec![0..6, 6..11]
+        );
+        assert_eq!(
+            logical_lines(text, &clusters, px(60.), Some(1)),
+            vec![0..11]
+        );
+        assert_eq!(logical_lines(text, &clusters, px(200.), None), vec![0..11]);
+    }
     use crate::GlyphId;
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {

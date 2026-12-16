@@ -51,7 +51,7 @@ goes through libmpv, so it starts fast and scrolls smoothly even with big feeds.
 - Arabic, Hebrew and other right-to-left text is shown in the right order
 - Shorts follow your account's recommendations when you're signed in, or start from the Shorts you watched last
 - Download the current Short from the vertical player's download button
-- libmpv player with hardware decoding, codec preference (AV1, VP9 or H.264), 360p up to 4K, enhanced bitrate, speed control (remembered per channel if you want), captions you can style (font, colour, opacity, background and edge, with a live preview), chapters and seek-bar preview thumbnails
+- libmpv player with hardware decoding, codec preference (AV1, VP9 or H.264), 360p up to 4K, enhanced bitrate, speed control with a slider (remembered per channel or across videos if you want), captions you can style (font, colour, opacity, background and edge, with a live preview), chapters and seek-bar preview thumbnails
 - A chapters panel beside the player, like youtube.com: click the chapter name in the player bar (or *View all* under the description) to list every chapter with its thumbnail, follow the one playing, and jump to any of them
 - Timestamps in descriptions and comments seek the video and bring the player back into view
 - Resumes where you left off, remembers your last quality, autoplays the next video or loops, and plays whole playlists as a queue
@@ -99,7 +99,8 @@ goes through libmpv, so it starts fast and scrolls smoothly even with big feeds.
 **Your data stays yours**
 - Subscriptions can live locally. The feed is built by fetching each channel directly, no account needed
 - Sign in with your Google account to get your own Home feed, subscriptions, playlists, likes and subscribe button. RustTube opens youtube.com/activate in your default browser with the sign-in code already filled in, so you only pick your account and allow access. RustTube imports your YouTube watch history and recent searches automatically after sign-in
-- Sign in to YouTube to open Watch later, Liked videos and any account Favorites playlist from the sidebar. The local playlists are available in Library.
+- **Local Favorites need no sign-in.** Open a video’s menu, choose **Save to playlist…**, then select **Favorites**. Open **Library → Favorites** to see the videos saved on this device.
+- **YouTube playlists are separate.** Sign in to open your account’s Watch later, Liked videos and any account Favorites playlist from the sidebar. Saving a local favorite does not add it to YouTube.
 - Signed in, a video that asks to confirm you're not a bot, or an age-restricted one, plays through YouTube's TV client as your account. Other videos start through the faster default client, and your views still reach the account. The JavaScript puzzles in YouTube's stream URLs are solved with the scripts from [yt-dlp/ejs](https://github.com/yt-dlp/ejs) in a built-in QuickJS engine, or in [Deno](https://deno.com) or [Node.js](https://nodejs.org) when one is installed, which is a few times faster
 - Videos you watch in RustTube and the positions you stop at go back to your YouTube account through the same sign-in, so other devices resume where you left off. If you prefer, connect a browser session instead under *Settings → General → YouTube watch history*: sign in with a fresh browser profile (Chrome, Edge, Brave or Chromium) that is deleted afterwards, or load a `cookies.txt` file
 - Your YouTube watch history refreshes in the background and when you return to RustTube
@@ -129,6 +130,7 @@ goes through libmpv, so it starts fast and scrolls smoothly even with big feeds.
 - English, Arabic, Azerbaijani, French, German, Japanese, Kazakh, Russian, Spanish (Latin America), Turkish, Ukrainian, Vietnamese, Simplified Chinese and Traditional Chinese in *Settings → General → App language*. YouTube has a separate language setting.
 - Smooth page, dialog and menu transitions, and mouse-wheel scrolling that glides instead of jumping
 - Scrollbars you can drag (shown on hover, or always), and pages scroll from the keyboard too: Page Up/Down, Home/End, the arrow keys and Space
+- Optional middle-click autoscroll in Settings → General. Hold the middle button while moving the pointer and release to stop, or middle-click to start and click again to stop.
 - Fits narrow windows like youtube.com: the sidebar shrinks to icons and then opens as a slide-over menu, and Home's category chips scroll sideways with arrow buttons. The sidebar remembers whether you left it open
 
 **Keeps itself up to date**
@@ -212,21 +214,21 @@ Windows doesn't have one.
 **Debian, Ubuntu, Mint**: install the `.deb`. This also installs libmpv:
 
 ```sh
-sudo apt install ./rusttube_1.3.0_amd64.deb
+sudo apt install ./rusttube_1.4.0_amd64.deb
 ```
 
 **Fedora, openSUSE**: install the `.rpm`:
 
 ```sh
-sudo dnf install ./rusttube-1.3.0.x86_64.rpm
+sudo dnf install ./rusttube-1.4.0.x86_64.rpm
 ```
 
 **Any Linux (x86_64), nothing to install**: download the AppImage, make it executable
 and run it. libmpv is inside, so video plays without installing anything else:
 
 ```sh
-chmod +x RustTube-1.3.0-x86_64.AppImage
-./RustTube-1.3.0-x86_64.AppImage
+chmod +x RustTube-1.4.0-x86_64.AppImage
+./RustTube-1.4.0-x86_64.AppImage
 ```
 
 **Other Linux (x86_64), installed for your user**: unpack `RustTube-<version>-linux-x86_64.tar.gz` and run
@@ -251,7 +253,7 @@ and each file has a signed build provenance attestation that ties it to the work
 run that built it. With the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify RustTube-1.3.0-macos.dmg --repo amitskr/RustTube
+gh attestation verify RustTube-1.4.0-macos.dmg --repo amitskr/RustTube
 ```
 
 Check a download against those before running it. The in-app updater also checks
@@ -318,7 +320,7 @@ The executable ends up at `target/release/rusttube` (or `target\release\rusttube
 To build the Windows installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
 
 ```powershell
-ISCC.exe /DAppVersion=1.3.0 installer\rusttube.iss
+ISCC.exe /DAppVersion=1.4.0 installer\rusttube.iss
 ```
 
 It lands in `dist\`. On Linux, install the packages listed in

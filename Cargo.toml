@@ -1,6 +1,6 @@
 [package]
 name = "rusttube"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2024"
 description = "A YouTube desktop client in Rust + GPUI with SponsorBlock, DeArrow, RYD, local subscriptions & macOS/Windows/Linux support"
 license = "MIT"
@@ -39,13 +39,14 @@ objc2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # already in the tree through GPUI's Windows backend
-windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # already in the tree through GPUI (ashpd); MPRIS for the desktop's media widget, see src/mpris.rs
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+x11rb = { version = "0.13", features = ["screensaver"] }
 
 [profile.dev.package."*"]
 opt-level = 2
@@ -57,7 +58,7 @@ lto = "thin"
 [profile.dev]
 opt-level = 1
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 
 # GPUI's Windows text backend with one fix: right-to-left text (Arabic, Hebrew)

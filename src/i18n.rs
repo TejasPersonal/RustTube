@@ -35,6 +35,10 @@ pub enum AppLanguage {
     ChineseTraditional,
     #[serde(rename = "ar")]
     Arabic,
+    #[serde(rename = "pl")]
+    Polish,
+    #[serde(rename = "pt")]
+    PortugueseBrazil,
 }
 
 impl AppLanguage {
@@ -50,9 +54,11 @@ impl AppLanguage {
         (Self::Ukrainian, "Українська"),
         (Self::Kazakh, "Қазақша"),
         (Self::Arabic, "العربية"),
+        (Self::Polish, "Polski"),
         (Self::Japanese, "日本語"),
         (Self::ChineseSimplified, "简体中文"),
         (Self::ChineseTraditional, "繁體中文"),
+        (Self::PortugueseBrazil, "Português (Brasil)"),
     ];
 
     pub fn code(self) -> &'static str {
@@ -71,6 +77,8 @@ impl AppLanguage {
             Self::Japanese => "ja",
             Self::ChineseSimplified => "zh-CN",
             Self::ChineseTraditional => "zh-TW",
+            Self::Polish => "pl",
+            Self::PortugueseBrazil => "pt",
         }
     }
 
@@ -88,6 +96,8 @@ impl AppLanguage {
         static JA: Catalog = Catalog::new(include_str!("i18n/locales/ja.json"));
         static ZH_CN: Catalog = Catalog::new(include_str!("i18n/locales/zh-CN.json"));
         static ZH_TW: Catalog = Catalog::new(include_str!("i18n/locales/zh-TW.json"));
+        static PL: Catalog = Catalog::new(include_str!("i18n/locales/pl.json"));
+        static PT_BR: Catalog = Catalog::new(include_str!("i18n/locales/pt.json"));
 
         Some(match self {
             Self::English => return None,
@@ -104,6 +114,8 @@ impl AppLanguage {
             Self::Japanese => &JA,
             Self::ChineseSimplified => &ZH_CN,
             Self::ChineseTraditional => &ZH_TW,
+            Self::Polish => &PL,
+            Self::PortugueseBrazil => &PT_BR,
         })
     }
 
@@ -285,5 +297,16 @@ mod tests {
         assert_eq!(AppLanguage::Arabic.translate("Settings"), "الإعدادات");
         assert_eq!(AppLanguage::Arabic.translate("Home"), "الصفحة الرئيسية");
         assert_eq!(AppLanguage::Arabic.translate("Subscribe"), "اشتراك");
+    }
+
+    #[test]
+    fn portuguese_brazil_interface_round_trips_and_translates() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"app_language":"pt","language":"en"}"#).unwrap();
+        assert_eq!(settings.app_language, AppLanguage::PortugueseBrazil);
+        assert_eq!(serde_json::to_value(settings).unwrap()["app_language"], "pt");
+        assert_eq!(AppLanguage::PortugueseBrazil.translate("Settings"), "Configurações");
+        assert_eq!(AppLanguage::PortugueseBrazil.translate("Home"), "Início");
+        assert_eq!(AppLanguage::PortugueseBrazil.translate("Subscribe"), "Inscrever-se");
     }
 }

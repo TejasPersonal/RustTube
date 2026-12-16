@@ -63,6 +63,12 @@ class LogicTest {
         assertFalse(f.allowsVideo(ok.copy(channelUrl = "https://www.youtube.com/channel/blocked")))
     }
 
+    @Test fun notInterestedVideosStayOutOfFeeds() {
+        val f = ContentFilter(AppSettings(notInterested = setOf("gone")), emptySet(), emptySet())
+        assertFalse(f.allowsVideo(VideoItem("gone", "Marked")))
+        assertTrue(f.allowsVideo(VideoItem("kept", "Not marked")))
+    }
+
     @Test fun historyDayLabels() {
         val today = LocalDate.of(2026, 3, 18)
         fun ms(d: LocalDate) = d.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()

@@ -129,7 +129,14 @@ impl CosmicTextSystem {
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        // cosmic-text 0.19 picks the CJK fallback face by exact locale
+        // match, so a region subtag (ja-JP, ko-KR) falls through to the
+        // Simplified Chinese face and kanji get Chinese glyph shapes.
+        if let Some(locale) = han_locale(font_system.locale()) {
+            let (_, db) = font_system.into_locale_and_db();
+            font_system = FontSystem::new_with_locale_and_db(locale.to_string(), db);
+        }
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
@@ -1881,5 +1888,35 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+}
+
+/// The locale cosmic-text's Han fallback understands, when it differs from
+/// the system's: Japanese and Korean with a region, script or encoding.
+fn han_locale(locale: &str) -> Option<&'static str> {
+    let lang = locale
+        .split(|c: char| c == '-' || c == '_' || c == '.' || c == '@')
+        .next()?
+        .to_ascii_lowercase();
+    let wanted = match lang.as_str() {
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => return None,
+    };
+    (locale != wanted).then_some(wanted)
+}
+
+#[cfg(test)]
+mod han_locale_tests {
+    use super::han_locale;
+
+    #[test]
+    fn japanese_and_korean_with_a_region_use_their_own_cjk_face() {
+        assert_eq!(han_locale("ja-JP"), Some("ja"));
+        assert_eq!(han_locale("ja_JP.UTF-8"), Some("ja"));
+        assert_eq!(han_locale("ko-KR"), Some("ko"));
+        assert_eq!(han_locale("ja"), None);
+        assert_eq!(han_locale("zh-TW"), None);
+        assert_eq!(han_locale("en-US"), None);
     }
 }

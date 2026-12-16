@@ -126,6 +126,7 @@ fun CommentsSection(
     progress: StateFlow<Progress>? = null,
     onSeek: ((Long) -> Unit)? = null,
     onSignIn: (() -> Unit)? = null,
+    creatorAvatar: String? = null,
 ) {
     val state by ctrl.state.collectAsState()
     val replies by ctrl.replies.collectAsState()
@@ -155,6 +156,7 @@ fun CommentsSection(
         onLink = onLink,
         onSeek = onSeek,
         isMine = { c -> c.id in state.mine || c.edit != null || c.deleteActions.isNotEmpty() },
+        creatorAvatar = creatorAvatar,
     )
 
     Column(modifier.fillMaxSize()) {
@@ -244,6 +246,7 @@ private class CommentRowActions(
     val onLink: (String) -> Unit,
     val onSeek: ((Long) -> Unit)?,
     val isMine: (WebComment) -> Boolean,
+    val creatorAvatar: String? = null,
 )
 
 @Composable
@@ -379,8 +382,8 @@ private fun CommentRow(c: WebComment, row: CommentRowActions, small: Boolean = f
                     disliked = !disliked
                 }
                 if (c.hearted) {
-                    Spacer(Modifier.width(4.dp))
-                    Icon(Icons.Filled.Favorite, "Hearted by creator", Modifier.size(16.dp), tint = Color(0xFFFF3B5C))
+                    Spacer(Modifier.width(6.dp))
+                    CreatorHeartBadge(row.creatorAvatar)
                 }
                 Spacer(Modifier.width(4.dp))
                 ReactButton(Icons.Outlined.ChatBubbleOutline, "Reply", false) { row.onReply(c) }
@@ -464,6 +467,28 @@ private fun Composer(
                     else Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (text.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CreatorHeartBadge(avatarUrl: String?) {
+    if (avatarUrl.isNullOrBlank()) {
+        Icon(Icons.Filled.Favorite, "Hearted by creator", Modifier.size(16.dp), tint = Color(0xFFFF3B5C))
+        return
+    }
+    Box(Modifier.size(width = 22.dp, height = 20.dp)) {
+        Avatar(avatarUrl, 16.dp, modifier = Modifier.align(Alignment.CenterStart))
+        Box(
+            Modifier
+                .align(Alignment.BottomEnd)
+                .size(11.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.background)
+                .padding(1.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Filled.Favorite, "Hearted by creator", Modifier.size(9.dp), tint = Color(0xFFFF0033))
         }
     }
 }

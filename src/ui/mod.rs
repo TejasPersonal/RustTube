@@ -8,7 +8,7 @@ pub mod pages;
 pub mod pip;
 pub mod slot;
 pub mod transcript_menu;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod topbar_drag;
 pub mod widgets;
 
@@ -34,7 +34,6 @@ pub struct Pal {
     pub chip: Hsla,
     pub chip_active_bg: Hsla,
     pub chip_active_fg: Hsla,
-    pub overlay: Hsla,
     /// youtube.com's green for the "Members only" label
     pub members: Hsla,
 }
@@ -65,7 +64,6 @@ impl Pal {
                 chip: rgb(0x272727).into(),
                 chip_active_bg: rgb(0xf1f1f1).into(),
                 chip_active_fg: rgb(0x0f0f0f).into(),
-                overlay: hsla(0., 0., 0., 0.8),
                 members: rgb(0x2ba640).into(),
             }
         } else {
@@ -84,7 +82,6 @@ impl Pal {
                 chip: rgb(0xf2f2f2).into(),
                 chip_active_bg: rgb(0x0f0f0f).into(),
                 chip_active_fg: rgb(0xffffff).into(),
-                overlay: hsla(0., 0., 0., 0.8),
                 members: rgb(0x2ba640).into(),
             }
         }
@@ -96,7 +93,7 @@ pub fn pal(cx: &App) -> Pal {
 }
 
 pub fn rem_size_for_scale(scale: f32) -> Pixels {
-    px(16.0 * scale.clamp(0.75, 1.5))
+    px(16.0 * scale.clamp(crate::store::UI_SCALE_MIN, crate::store::UI_SCALE_MAX))
 }
 
 pub fn ui_rem_size() -> Pixels {
@@ -227,7 +224,18 @@ pub fn toast_with_action(
     toast_with_actions(cx, text, action.into_iter().collect());
 }
 
-pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>) {
+pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>) {
+    toast_with_actions_for(cx, text, actions, std::time::Duration::from_secs(4));
+}
+
+/// Like `toast_with_actions`, with its own lifetime: a longer one keeps an Undo
+/// reachable for as long as the hide it reverses.
+pub fn toast_with_actions_for(
+    cx: &mut App,
+    text: impl Into<SharedString>,
+    mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
+    life: std::time::Duration,
+) {
     let action = if actions.is_empty() { None } else { Some(actions.remove(0)) };
     let t = cx.default_global::<Toasts>();
     t.next += 1;
@@ -238,7 +246,7 @@ pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, mut actio
     }
     cx.refresh_windows();
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+        cx.background_executor().timer(life).await;
         let _ = cx.update(|cx| {
             cx.default_global::<Toasts>().items.retain(|x| x.id != id);
             cx.refresh_windows();
@@ -463,7 +471,7 @@ pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
     toast(cx, crate::i18n::t("Copied to clipboard"));
 }
 
-/// Brand colors of the Stream Tube logo.
+/// Brand colors of the RustTube logo.
 pub const BRAND_PINK: u32 = 0xF0307E;
 pub const BRAND_VIOLET: u32 = 0x7A3CF5;
 
@@ -506,7 +514,8 @@ mod tests {
 
     #[test]
     fn rem_size_clamps_and_scales_base_16() {
-        assert_eq!(rem_size_for_scale(0.5), px(12.0));
+        assert_eq!(rem_size_for_scale(0.25), px(8.0));
+        assert_eq!(rem_size_for_scale(0.5), px(8.0));
         assert_eq!(rem_size_for_scale(0.9), px(14.4));
         assert_eq!(rem_size_for_scale(1.0), px(16.0));
         assert_eq!(rem_size_for_scale(1.25), px(20.0));

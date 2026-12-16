@@ -2,6 +2,7 @@ package com.streamtube.app.ui.screens.watch
 
 import kotlinx.coroutines.launch
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.gestures.draggable
 import com.streamtube.app.data.Rating
@@ -218,7 +219,7 @@ fun WatchDetails(
                         )
                     }
                 }
-                item { ActionPill(Icons.Outlined.Share, "Share") { actions.share(v.title, v.url) } }
+                item { ActionPill(Icons.AutoMirrored.Outlined.Reply, "Share", mirrorIcon = true) { actions.share(v.title, v.url) } }
                 if (!v.isLive) item { ActionPill(Icons.Outlined.Download, "Download", onClick = onDownload) }
                 item { ActionPill(Icons.AutoMirrored.Filled.PlaylistAdd, "Save", onClick = onSave) }
                 item {
@@ -239,7 +240,7 @@ fun WatchDetails(
             else commentsCtrl?.let { ctrl ->
                 val cs by ctrl.state.collectAsState()
                 CommentsTeaser(
-                    count = cs.countText ?: cs.items.size.takeIf { it > 0 }?.let { if (cs.endReached) "$it" else "$it+" },
+                    count = cs.countText?.let { t -> t.filter(Char::isDigit).toLongOrNull()?.takeIf { t.none(Char::isLetter) }?.let(Format::compact) ?: t } ?: cs.items.size.takeIf { it > 0 }?.let { if (cs.endReached) "$it" else "$it+" },
                     first = cs.items.firstOrNull(), loading = cs.loading,
                     disabled = cs.disabled, onClick = { onPanel(WatchPanel.Comments) },
                 )
@@ -276,7 +277,7 @@ fun WatchDetails(
 private val PillHeight = 36.dp
 
 @Composable
-private fun ActionPill(icon: ImageVector, label: String, selected: Boolean = false, onClick: () -> Unit) {
+private fun ActionPill(icon: ImageVector, label: String, selected: Boolean = false, mirrorIcon: Boolean = false, onClick: () -> Unit) {
     val extra = StreamTubeTheme.extra
     val bg by animateColorAsState(if (selected) MaterialTheme.colorScheme.primaryContainer else extra.chip, label = "pillBg")
     Row(
@@ -284,7 +285,7 @@ private fun ActionPill(icon: ImageVector, label: String, selected: Boolean = fal
             .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(20.dp))
+        Icon(icon, null, Modifier.size(20.dp).graphicsLayer { if (mirrorIcon) scaleX = -1f })
         Spacer(Modifier.width(6.dp))
         Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
@@ -487,9 +488,11 @@ fun CommentsPanel(vm: WatchViewModel, manager: PlayerManager, onLink: (String) -
     val ctrl by vm.comments.collectAsState()
     val c = ctrl ?: return
     val st by c.state.collectAsState()
+    val playerState by manager.state.collectAsState()
+    val creatorAvatar = playerState.details?.channelAvatar ?: playerState.current?.channelAvatar
     PanelScaffold("Comments", subtitle = st.countText, onClose = onClose) {
         com.streamtube.app.ui.screens.comments.CommentsSection(
-            c, onLink, progress = manager.progress, onSeek = { manager.seekTo(it) },
+            c, onLink, progress = manager.progress, onSeek = { manager.seekTo(it) }, creatorAvatar = creatorAvatar,
         )
     }
 }

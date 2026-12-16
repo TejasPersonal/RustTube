@@ -82,6 +82,12 @@ class AppUpdater(
 
     fun checkForUpdate(manual: Boolean) {
         if (_state.value is UpdateState.Checking || _state.value is UpdateState.Downloading) return
+        // A debug build ("1.2.2-debug", com.streamtube.app.debug) can't update itself: "-debug" reads
+        // as older than the release of the same version, and the release APK installs as a second app.
+        if (BuildConfig.DEBUG) {
+            _state.value = if (manual) UpdateState.Error("Debug builds don't update themselves") else UpdateState.Idle
+            return
+        }
         _state.value = UpdateState.Checking
         scope.launch {
             val result = withContext(Dispatchers.IO) { fetchLatestAndroidRelease() }

@@ -1,5 +1,6 @@
 package com.streamtube.app.ui.components
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -145,8 +146,8 @@ fun MainTopBar(extraActions: @Composable RowScope.() -> Unit = {}) {
         AppLogo()
         Spacer(Modifier.weight(1f))
         extraActions()
-        IconButton(onClick = { actions.openSearch() }) { Icon(Icons.Outlined.Search, "Search") }
-        IconButton(onClick = { actions.openSettings() }) { Icon(Icons.Outlined.Settings, "Settings") }
+        IconButton(onClick = { actions.openSearch() }) { Icon(Icons.Outlined.Search, stringResource(R.string.action_search)) }
+        IconButton(onClick = { actions.openSettings() }) { Icon(Icons.Outlined.Settings, stringResource(R.string.action_settings)) }
     }
 }
 
@@ -158,7 +159,7 @@ fun BackTopBar(title: String, subtitle: String? = null, actions: @Composable Row
         Modifier.fillMaxWidth().statusBarsPadding().height(56.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { app.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        IconButton(onClick = { app.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back)) }
         Column(Modifier.weight(1f).padding(start = 4.dp)) {
             Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)

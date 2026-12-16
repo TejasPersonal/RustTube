@@ -51,6 +51,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.foundation.text.appendInlineContent
 import com.streamtube.app.data.innertube.ChatMessage
 import com.streamtube.app.data.innertube.ChatRole
 import com.streamtube.app.ui.LocalActions
@@ -80,7 +82,7 @@ fun LiveChatTeaser(ctrl: LiveChatController, onClick: () -> Unit) {
                 last != null -> Row(verticalAlignment = Alignment.CenterVertically) {
                     Avatar(last.authorPhoto, 24.dp)
                     Spacer(Modifier.width(8.dp))
-                    Text(line(last), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(line(last), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis, inlineContent = emojiContent(last))
                 }
                 st.unavailable -> Text("Chat is turned off for this stream.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 st.error != null -> Text(st.error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -140,7 +142,11 @@ fun LiveChatContent(chat: LiveChatController, modifier: Modifier = Modifier) {
                     val text = draft.trim()
                     if (text.isNotEmpty() && !st.sending) scope.launch {
                         val err = chat.send(text)
-                        if (err == null) draft = "" else actions.toast(err)
+                        when {
+                            err == null -> draft = ""
+                            err.contains("Sign in with Google") -> actions.toast(err, "Sign in") { actions.openAccount() }
+                            else -> actions.toast(err)
+                        }
                     }
                 }
                 TextField(
@@ -170,7 +176,7 @@ private fun ChatRow(m: ChatMessage) {
     ) {
         Avatar(m.authorPhoto, 24.dp)
         Spacer(Modifier.width(10.dp))
-        Text(line(m), style = MaterialTheme.typography.bodyMedium)
+        Text(line(m), style = MaterialTheme.typography.bodyMedium, inlineContent = emojiContent(m))
     }
 }
 
@@ -185,5 +191,23 @@ private fun line(m: ChatMessage) = buildAnnotatedString {
     withStyle(SpanStyle(color = color, fontWeight = FontWeight.Medium)) { append(m.author + if (m.verified) " ✓" else "") }
     if (m.paid != null) withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("  ${m.paid}") }
     append("  ")
-    append(m.text)
+    if (m.emojis.isEmpty()) { append(m.text); return@buildAnnotatedString }
+    // Custom emoji are pictures, drawn in the line where their shortcut stands.
+    val pattern = Regex(m.emojis.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) })
+    var at = 0
+    for (hit in pattern.findAll(m.text)) {
+        append(m.text, at, hit.range.first)
+        appendInlineContent("emoji:" + hit.value, hit.value)
+        at = hit.range.last + 1
+    }
+    append(m.text, at, m.text.length)
 }
+
+private fun emojiContent(m: ChatMessage): Map<String, androidx.compose.foundation.text.InlineTextContent> =
+    m.emojis.entries.associate { (shortcut, url) ->
+        "emoji:$shortcut" to androidx.compose.foundation.text.InlineTextContent(
+            androidx.compose.ui.text.Placeholder(1.35.em, 1.35.em, androidx.compose.ui.text.PlaceholderVerticalAlign.TextCenter)
+        ) {
+            coil3.compose.AsyncImage(model = url, contentDescription = shortcut, modifier = Modifier.fillMaxSize())
+        }
+    }

@@ -184,9 +184,11 @@ fun SearchScreen(initial: String?) {
     fun go(q: String) {
         if (q.isBlank()) return
         if (actions.handleLink(q.trim())) return
+        // Losing focus may commit the keyboard's composing text, so clear focus
+        // before applying the submitted query and switching to results.
+        focusManager.clearFocus()
         field = TextFieldValue(q, TextRange(q.length))
         editing = false
-        focusManager.clearFocus()
         vm.submit(q)
     }
 

@@ -6,7 +6,7 @@ import com.streamtube.app.data.prefs.AppSettings
 
 /**
  * Applies the content filters from Settings (hidden Shorts/live/upcoming/watched videos,
- * blocked channels and blocked keywords) to any list shown in a feed.
+ * blocked channels, blocked keywords and videos marked Not interested) to any list shown in a feed.
  */
 class ContentFilter(
     private val settings: AppSettings,
@@ -23,6 +23,7 @@ class ContentFilter(
 
     fun allowsVideo(v: VideoItem, allowShorts: Boolean = false): Boolean {
         if (v.channelUrl.isNotEmpty() && v.channelUrl in blockedChannels) return false
+        if (v.id in settings.notInterested) return false
         if (!allowShorts && settings.hideShorts && v.isShort) return false
         if (settings.hideLive && v.isLive) return false
         if (settings.hideUpcoming && v.isUpcoming) return false

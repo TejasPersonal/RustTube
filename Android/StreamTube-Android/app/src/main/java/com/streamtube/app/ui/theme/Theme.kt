@@ -1,5 +1,8 @@
 package com.streamtube.app.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,14 +17,17 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.streamtube.app.data.prefs.AppSettings
 
 /** Colors outside Material's scheme that the YouTube-style UI needs. */
@@ -145,11 +151,37 @@ fun isAppDark(settings: AppSettings): Boolean = when (settings.theme) {
     else -> isSystemInDarkTheme()
 }
 
+// The platform's scrims behind the 3-button navigation bar. `enableEdgeToEdge()`
+// picks them from the system theme; the app theme can differ.
+private val NavBarLightScrim = 0xe6FFFFFF.toInt()
+private val NavBarDarkScrim = 0x801B1B1B.toInt()
+
 @Composable
+@Suppress("DEPRECATION")
 fun StreamTubeTheme(settings: AppSettings, content: @Composable () -> Unit) {
     val dark = isAppDark(settings)
     val accent = Color(settings.accent)
     val context = LocalContext.current
+    // The app theme can differ from the system one (for example Dark in a light
+    // system), so the status and navigation bar icons and the navigation bar scrim
+    // have to follow the app.
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = view.context.findActivity()?.window ?: return@SideEffect
+            // `enableEdgeToEdge()` in onCreate() follows the system theme. Follow the
+            // app theme instead, so a dark app on a light system doesn't get a light
+            // navigation bar scrim behind its light icons (and the reverse). The
+            // gesture navigation bar ignores this colour and stays transparent.
+            window.navigationBarColor = if (dark) NavBarDarkScrim else NavBarLightScrim
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = false
+            }
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
+    }
     var scheme = if (dark) darkScheme(accent, settings.amoled) else lightScheme(accent)
     if (settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         val dyn = if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
@@ -186,4 +218,14 @@ fun StreamTubeTheme(settings: AppSettings, content: @Composable () -> Unit) {
             CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides scheme.onSurface, content = content)
         }
     }
+}
+
+/** Compose wraps the activity in a theme context, so unwrap it for the window. */
+private fun Context.findActivity(): Activity? {
+    var context = this
+    while (context is ContextWrapper) {
+        if (context is Activity) return context
+        context = context.baseContext
+    }
+    return null
 }

@@ -22,5 +22,10 @@ The DirectX atlas keeps one emptied image texture as a spare instead of
 releasing it, so a playing video (a new image every frame) reuses two textures
 instead of creating and releasing one per frame.
 
+`start_window_move` is implemented (upstream leaves it empty on Windows), so the
+top bar can be dragged from its buttons and search field. It posts
+`SC_MOVE | HTCAPTION` and, when that move loop ends, reports the left-button
+release the loop consumed as a GPUI mouse up.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

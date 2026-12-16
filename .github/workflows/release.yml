@@ -5,7 +5,7 @@ name: Release
 # for each file. Publishing the draft is left to a maintainer; once published,
 # immutable releases keep the files from being changed.
 #
-# Start it by pushing a version tag (git tag v1.3.0 && git push origin v1.3.0)
+# Start it by pushing a version tag (git tag v1.4.0 && git push origin v1.4.0)
 # or from the Actions tab, choosing the tag under "Use workflow from".
 
 on:
@@ -27,7 +27,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Tag matches Cargo.toml
         id: v
@@ -69,7 +69,7 @@ jobs:
       id-token: write       # sign the attestations (Sigstore)
       attestations: write   # store them on GitHub
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -1,5 +1,7 @@
 package com.streamtube.app.ui.screens.home
 
+import androidx.compose.ui.res.stringResource
+import com.streamtube.app.R
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -73,20 +75,20 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
 /** One Home chip and where its videos come from. */
-sealed class HomeTab(val label: String) {
-    data object ForYou : HomeTab("All")
-    data object Recent : HomeTab("Recently uploaded")
-    data class Topic(val kiosk: Kiosk, val fallbackQuery: String) : HomeTab(kiosk.label)
+sealed class HomeTab(val label: Int) {
+    data object ForYou : HomeTab(R.string.home_all)
+    data object Recent : HomeTab(R.string.home_recent)
+    data class Topic(val kiosk: Kiosk, val fallbackQuery: String, val labelRes: Int) : HomeTab(labelRes)
 }
 
 class HomeViewModel(private val c: AppContainer) : ViewModel() {
     val tabs: List<HomeTab> = listOf(
         HomeTab.ForYou, HomeTab.Recent,
-        HomeTab.Topic(Kiosk.Gaming, "gaming"),
-        HomeTab.Topic(Kiosk.Music, "music"),
-        HomeTab.Topic(Kiosk.Podcasts, "podcast"),
-        HomeTab.Topic(Kiosk.Live, "live now"),
-        HomeTab.Topic(Kiosk.Movies, "official trailer"),
+        HomeTab.Topic(Kiosk.Gaming, "gaming", R.string.home_gaming),
+        HomeTab.Topic(Kiosk.Music, "music", R.string.home_music),
+        HomeTab.Topic(Kiosk.Podcasts, "podcast", R.string.home_podcasts),
+        HomeTab.Topic(Kiosk.Live, "live now", R.string.home_live),
+        HomeTab.Topic(Kiosk.Movies, "official trailer", R.string.home_movies),
     )
 
     private val pagers = HashMap<HomeTab, Pager<ContentItem>>()
@@ -220,7 +222,7 @@ fun HomeScreen() {
     HideOnScrollScaffold(header = {
         Column {
             MainTopBar()
-            ChipRow(tabs.map { it.label }, selected, { selected = it }, Modifier.padding(bottom = 8.dp))
+            ChipRow(tabs.map { stringResource(it.label) }, selected, { selected = it }, Modifier.padding(bottom = 8.dp))
         }
     }) { padding ->
         AnimatedContent(
@@ -242,8 +244,8 @@ fun HomeScreen() {
                 onRefresh = { pager.load(refresh = true) },
                 onMore = { pager.loadMore() },
                 onRetryMore = { pager.retryMore() },
-                emptyTitle = if (t == HomeTab.Recent) "No recent uploads" else "Nothing here yet",
-                emptyMessage = if (t == HomeTab.Recent) "Subscribe to channels and their new videos from the last two weeks show up here." else "Pull down to refresh.",
+                emptyTitle = if (t == HomeTab.Recent) stringResource(R.string.home_no_recent) else stringResource(R.string.home_empty),
+                emptyMessage = if (t == HomeTab.Recent) stringResource(R.string.home_subscribe) else stringResource(R.string.home_refresh),
                 shelfShorts = t == HomeTab.ForYou,
             )
         }

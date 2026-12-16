@@ -148,6 +148,8 @@ impl SearchPage {
         for (index, item) in items.iter().enumerate() {
             match item {
                 Item::Video(video) if store::is_filtered(video, settings) => {}
+                // a blocked channel's card leaves the results like its videos do (#267)
+                Item::Channel(channel) if store::is_blocked_channel(&channel.id, settings) => {}
                 Item::Video(video) if video.is_short => {
                     if shorts.len() < 6 {
                         shorts.push(index);
@@ -369,7 +371,8 @@ impl Render for SearchPage {
                             ).into_any_element()
                         }
                     };
-                    div().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
+                    // full width, so the results column sits in the middle on wide windows
+                    div().w_full().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
                 })
                 .absolute()
                 .inset_0()
