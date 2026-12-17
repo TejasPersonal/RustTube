@@ -3779,6 +3779,8 @@ impl AppView {
         // and search field move the window too.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
+        #[cfg(target_os = "macos")]
+        let bar = bar.child(select_in_search(self.search.clone()));
         bar
     }
 
@@ -5156,6 +5158,49 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
         }
     });
     gap
+}
+
+/// macOS moves the window on a drag anywhere in its title bar strip, and the search
+/// field reaches into it: selecting part of the text moved the window instead. The
+/// window stays put while the pointer is over a field with text; as on Linux, an
+/// empty field still moves it.
+#[cfg(target_os = "macos")]
+fn select_in_search(search: Entity<InputState>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| {
+                // a press keeps what it started as
+                if event.pressed_button.is_some() {
+                    return;
+                }
+                let input = search.read(cx);
+                let over_text = input.input_bounds().contains(&event.position) && input.text().len() > 0;
+                set_window_movable(window, !over_text);
+            });
+        },
+    )
+    .absolute()
+}
+
+#[cfg(target_os = "macos")]
+fn set_window_movable(window: &Window, movable: bool) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // SAFETY: the NSView belongs to this live window, on the main thread.
+    unsafe {
+        let view: &AnyObject = handle.ns_view.cast().as_ref();
+        let ns_window: Option<Retained<AnyObject>> = msg_send![view, window];
+        let Some(ns_window) = ns_window else { return };
+        let is_movable: bool = msg_send![&*ns_window, isMovable];
+        if is_movable != movable {
+            let _: () = msg_send![&*ns_window, setMovable: movable];
+        }
+    }
 }
 
 /// Minimize / maximize / close, drawn in the top bar. The OS handles the clicks
