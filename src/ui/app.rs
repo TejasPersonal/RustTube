@@ -2073,7 +2073,7 @@ impl AppView {
             let confirmed = self.web_login.channel_confirmed.load(Ordering::Relaxed);
             col = col
                 .child(div().text_sm().text_color(p.text2).child(t(
-                    "In the browser, open your YouTube profile menu and choose the channel for your watch history.",
+                    "In the browser, open your YouTube profile menu and choose the channel for your watch history, then close the browser window.",
                 )))
                 .child(div().flex().flex_wrap().justify_end().gap_2().child(cancel).child(
                     pill("wsi-use-channel", None, if confirmed { "Waiting for sign-in…" } else { "Use current YouTube channel" }, cx)
