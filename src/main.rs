@@ -152,6 +152,8 @@ fn main() {
                 app_id: Some("rusttube".into()),
                 window_bounds: Some(window_bounds),
                 display_id,
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("RustTube".into()),
                     appears_transparent: true,
