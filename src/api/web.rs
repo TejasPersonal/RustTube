@@ -347,7 +347,7 @@ fn known_chromium_browser(path: &std::path::Path) -> Option<&'static str> {
     let full = path.to_string_lossy().to_ascii_lowercase();
     let file = full.rsplit(['/', '\\']).next()?;
     match file {
-        "brave.exe" | "brave-browser" | "brave" => Some("Brave"),
+        "brave.exe" | "brave-browser" | "brave" | "brave-origin" => Some("Brave"),
         "msedge.exe" | "microsoft-edge" | "microsoft-edge-stable" => Some("Microsoft Edge"),
         "vivaldi.exe" | "vivaldi" | "vivaldi-stable" => Some("Vivaldi"),
         "chromium.exe" | "chromium" | "chromium-browser" => Some("Chromium"),
@@ -361,7 +361,7 @@ fn known_chromium_browser(path: &std::path::Path) -> Option<&'static str> {
 fn desktop_id_to_browser(desktop_id: &str) -> Option<(&'static str, &'static [&'static str])> {
     let id = desktop_id.trim().to_ascii_lowercase();
     if id.contains("brave") {
-        Some(("Brave", &["brave-browser", "brave"]))
+        Some(("Brave", &["brave-browser", "brave", "brave-origin"]))
     } else if id.contains("google-chrome") || id.contains("com.google.chrome") {
         Some(("Google Chrome", &["google-chrome", "google-chrome-stable"]))
     } else if id.contains("chromium") {
@@ -482,6 +482,7 @@ fn find_browser() -> Option<(String, PathBuf)> {
             ("Chromium", "chromium-browser"),
             ("Brave", "brave-browser"),
             ("Brave", "brave"),
+            ("Brave", "brave-origin"),
             ("Microsoft Edge", "microsoft-edge"),
             ("Microsoft Edge", "microsoft-edge-stable"),
             ("Vivaldi", "vivaldi"),
