@@ -308,7 +308,7 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
     }
     let data = json!({ "type": "player", "player": player.js, "requests": requests, "output_preprocessed": false });
     let program = format!(
-        "{}\nObject.assign(globalThis, lib);\n{}\nconsole.log(JSON.stringify(jsc({})));\n",
+        "{}\nconst _mods = lib.lib || lib;\nObject.assign(globalThis, _mods);\n{{ const require = (m) => {{ if (m in _mods) return _mods[m]; throw new Error(\"Cannot find module \" + m); }};\n{}\n}}\nconsole.log(JSON.stringify((jsc.default || jsc)({})));\n",
         scripts.0,
         scripts.1,
         serde_json::to_string(&data)?
